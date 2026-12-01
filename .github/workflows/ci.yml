@@ -37,6 +37,38 @@ jobs:
       - name: Docs
         run: cargo doc --no-deps --all-features
 
+  # The renderer on each OS, headless: Metal on macOS, Mesa's software Vulkan on Linux, WARP
+  # (D3D12 on the CPU) on Windows. render_test checks damage tracking and frames painted
+  # straight into the target pixel for pixel; the PNGs are kept to look at.
+  render:
+    name: render (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install fonts and a software Vulkan driver
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-dejavu-core mesa-vulkan-drivers libvulkan1
+      - name: Render test
+        run: cargo run --release --example render_test
+      - name: Showcase snapshots
+        run: |
+          cargo run --release --example showcase -- --snapshot target/showcase.png 1600 1000
+          cargo run --release --example showcase -- --snapshot target/showcase-effects.png 1600 1000 effects
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: render-${{ matrix.os }}
+          path: |
+            target/render_test_*.png
+            target/showcase*.png
+          if-no-files-found: ignore
+
   msrv:
     name: MSRV (rust-version)
     runs-on: windows-latest
