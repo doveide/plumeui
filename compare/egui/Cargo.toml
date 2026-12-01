@@ -1,0 +1,22 @@
+# egui's version of `examples/ui_bench.rs`, for the comparison in the README: egui 0.37 with
+# egui_dock for the dock and egui-wgpu for `--gpu`, as their READMEs say to depend on them.
+#
+#     cargo run --release --manifest-path compare/egui/Cargo.toml -- --frames 300
+#     cargo run --release --manifest-path compare/egui/Cargo.toml -- --frames 300 --gpu
+[package]
+name = "egui-ui-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+egui = "0.37"
+egui_dock = "0.22"
+egui-wgpu = "0.37"
+wgpu = "30"
+pollster = "1"
+
+[profile.release]
+incremental = false
+
+[workspace]

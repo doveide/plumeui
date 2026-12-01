@@ -408,12 +408,13 @@ impl<'l, L: TextLines + ?Sized> CodeView<'l, L> {
 
     /// Fills the available space with the view (scrolls with the wheel).
     pub fn show(self, ui: &mut Ui) -> Response {
-        self.show_hovered(ui).0
+        self.show_rows(ui).response
     }
 
-    /// [`show`](Self::show), and the line under the pointer with its row (e.g. to show
-    /// something about it).
-    pub fn show_hovered(self, ui: &mut Ui) -> (Response, Option<(usize, Rect)>) {
+    /// [`show`](Self::show), and where the lines went: the one under the pointer, and the row
+    /// of any line, to lay things over the code that scroll with it (a hunk's buttons, an
+    /// inline prompt).
+    pub fn show_rows(self, ui: &mut Ui) -> CodeViewResponse {
         let st = ui.style().clone();
         let id = self.id.unwrap_or_else(|| ui.next_auto_id());
         let rect = ui.available_rect();
@@ -552,7 +553,30 @@ impl<'l, L: TextLines + ?Sized> CodeView<'l, L> {
                 let i = ((p.y - top) / row_h).floor();
                 (i >= 0.0 && (i as usize) < n).then(|| (i as usize, row_rect(i as usize)))
             });
-        (resp, hovered)
+        CodeViewResponse { response: resp, hovered, clip, top, row_height: row_h, x: rect.min.x, width: rect.width() }
+    }
+}
+
+/// What [`CodeView::show_rows`] did: its response, and where its lines are this frame.
+#[derive(Clone, Copy, Debug)]
+pub struct CodeViewResponse {
+    /// The view's own response (hover, scrolling).
+    pub response: Response,
+    /// The line under the pointer, with its row.
+    pub hovered: Option<(usize, Rect)>,
+    /// The part of the view on screen: rows outside it are scrolled out of sight.
+    pub clip: Rect,
+    top: f32,
+    row_height: f32,
+    x: f32,
+    width: f32,
+}
+
+impl CodeViewResponse {
+    /// The row of line `index` (0-based) across the view, where it is this frame, scrolled
+    /// out of [`clip`](Self::clip) or not.
+    pub fn line_rect(&self, index: usize) -> Rect {
+        Rect::from_min_size(vec2(self.x, self.top + index as f32 * self.row_height), vec2(self.width, self.row_height))
     }
 }
 

@@ -56,10 +56,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-dejavu-core mesa-vulkan-drivers libvulkan1
       - name: Render test
         run: cargo run --release --example render_test
-      - name: Showcase snapshots
+      - name: Example snapshots
         run: |
-          cargo run --release --example showcase -- --snapshot target/showcase.png 1600 1000
-          cargo run --release --example showcase -- --snapshot target/showcase-effects.png 1600 1000 effects
+          cargo run --release --example showcase -- --snapshot target/showcase.png
+          cargo run --release --example dove_base_window -- --snapshot target/dove.png
       - uses: actions/upload-artifact@v4
         if: always()
         with:

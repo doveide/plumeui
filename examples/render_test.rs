@@ -489,7 +489,7 @@ fn glass(d: &mut DrawList, assets: &mut Assets, variant: u32) {
 
 /// Effect layers: blur-based glow, drop shadows of arbitrary shapes, color adjust,
 /// content blur, group opacity, nesting and a backdrop inside a layer. Variant 1 pulses the
-/// recolored glow (like the showcase logo).
+/// recolored glow.
 fn effects(d: &mut DrawList, assets: &mut Assets, variant: u32) {
     let x0 = 920.0;
     label(d, vec2(x0, 344.0), "effect layers");

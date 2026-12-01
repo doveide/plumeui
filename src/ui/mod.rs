@@ -106,7 +106,7 @@ pub use style::Style;
 pub use text_measure::TextMeasure;
 pub use widgets::{
     format_count, format_percent, paint_wire, write_count, write_percent, AgentAvatar, AgentStatus, AvatarContent, AvatarStack,
-    AvatarStackResponse, Axis, Button, ButtonKind, CanvasState, CanvasTransform, CodeDocument, CodeEditor, CodeView, Column, Completion, CompletionList,
+    AvatarStackResponse, Axis, Button, ButtonKind, CanvasState, CanvasTransform, CodeDocument, CodeEditor, CodeView, CodeViewResponse, Column, Completion, CompletionList,
     Container, Decor, Dialog, DockNode, DockResponse, DockState, DockTab, DropdownPill, EditorResponse, FloatingDock, GridKind, IconButtonKind,
     LayoutError, LegendRow, LineMark, LineSink, MenuItem, MenuTone, Meter, NodeId, NumberField, Popover, PopoverAlign, Pos, Segmented, Selection,
     Side, Slider, SortOrder, Spans, StyledLine, Swatch, Tab, TabBar, TabBarResponse, Table, TableResponse, TableState, TabsNode,

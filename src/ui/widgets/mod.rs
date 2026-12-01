@@ -41,7 +41,7 @@ pub use button::{Button, ButtonKind, IconButtonKind};
 pub use canvas::{paint_wire, CanvasState, CanvasTransform, GridKind};
 pub use code_doc::{CodeDocument, Pos, Selection};
 pub use code_editor::{CodeEditor, Completion, CompletionList, Decor, EditorResponse};
-pub use code_view::{CodeView, LineMark, LineSink, Spans, StyledLine, TextLines};
+pub use code_view::{CodeView, CodeViewResponse, LineMark, LineSink, Spans, StyledLine, TextLines};
 pub use dock::{Axis, Container, DockNode, DockResponse, DockState, DockTab, FloatingDock, LayoutError, NodeId, Side, TabsNode};
 pub use menu::{MenuItem, MenuTone};
 pub use meter::{

@@ -1,856 +1,1365 @@
-//! A compact gallery of plume: a dock area plus floating dock windows, every
-//! widget, a 2,000-row table, Lucide icons, animations (springs, tweens, presence,
-//! keyframes) and the renderer's effects (glow, drop shadow, color adjust, acrylic
-//! backdrop blur, radial/conic/linear gradients, inner shadow).
+//! A Cursor-style code editor window built with plume, in dove's Graphite colors: the
+//! explorer, editor tabs, code with an agent's edit shown inline, the terminal, the agent
+//! pane (the conversation, its tool calls and edit, the composer) and the status bar, under
+//! the window's own title bar.
 //!
-//! - Drag tabs along a bar to reorder them, onto any pane (or a floating window) to
-//!   re-dock them; drag a floating window by its title to dock the whole window; close
-//!   tabs with ×, a middle click or their right-click menu, and bring them back with
-//!   "Reopen". Double-click a tab to maximize its group; double-click a window's title
-//!   to fold it up.
-//! - "Live" runs the looping keyframe animations; switch it off (or show the
-//!   Widgets tab) and the app goes fully idle.
+//! What works: folders fold, files open in tabs, Keep and Undo (on the hunk, the review bar
+//! or the agent pane) settle the agent's edit, the composer takes text (Enter sends it to the
+//! conversation), the layout buttons at the top right hide and show the explorer, the
+//! terminal and the agent pane, and the title bar moves, maximizes and closes the window.
+//!
+//! Fonts: Inter and JetBrains Mono (SIL OFL 1.1), bundled in `examples/assets/dove`.
 //!
 //! Run with `cargo run --release --example showcase`.
-//! `-- --snapshot <file.png> [width height [tab]]` renders headlessly at 2x instead (at
-//! 1280×800 unless a size is given; a `tab` — Widgets, Files, Effects or Motion — is
-//! brought to the front and the About window left closed).
+//! `-- --snapshot <file.png> [width height]` renders it headlessly at 2x instead (at
+//! 1280×800 unless a size is given).
 
-use std::f32::consts::TAU;
-use std::fmt::Write as _;
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::hash::Hash;
 
-use plumeui::anim::{Easing, Keyframes, Motion, Pace, Repeat};
 use plumeui::app::{run, App, AppConfig};
 use plumeui::headless;
-use plumeui::paint::{BackdropBlur, ColorAdjust, DropShadow, Effect, Glow, Stops};
+use plumeui::input::{CursorIcon, ResizeEdge, WindowCommand};
 use plumeui::text::FontId;
-use plumeui::ui::{Align, Column, DockState, DockTab, NumberField, Slider, SortOrder, Table, TableState, TextEdit, Ui, Window};
-use plumeui::{vec2, Assets, Color, Fill, IconId, Rect, Transform, Vec2};
+use plumeui::ui::{Align, CodeView, Glyph, LineMark, LineSink, Response, Sense, Style, StyledLine, TextArea, TextLines, Ui};
+use plumeui::{vec2, Assets, Color, Corners, IconId, Rect, Vec2};
 
-const BG: Color = Color::hex(0x1b1918);
-const ORANGE: Color = Color::hex(0xe07a5f);
-const BLUE: Color = Color::hex(0x7fa7e0);
-const PURPLE: Color = Color::hex(0xa58be0);
-const GREEN: Color = Color::hex(0x7fb07f);
-const YELLOW: Color = Color::hex(0xd4b05c);
 /// Initial window size, and the `--snapshot` size unless one is given.
 const WINDOW_SIZE: (f32, f32) = (1280.0, 800.0);
 
-// ---------------------------------------------------------------------------
-// Icons, looked up once in `App::init`.
+// dove's Graphite palette (`Style::graphite`) and the editor's own tokens.
+const BG: Color = Color::hex(0x151515);
+const EDITOR: Color = Color::hex(0x191919);
+const RAISED: Color = Color::hex(0x1f1f1f);
+const HOVER: Color = Color::hex(0x262626);
+const SELECTED: Color = Color::hex(0x2c2c2c);
+const LINE: Color = Color::hex(0x262626);
+const LINE_STRONG: Color = Color::hex(0x333333);
+const TEXT: Color = Color::hex(0xf2f2f2);
+const SECONDARY: Color = Color::hex(0xc8c8c8);
+const MUTED: Color = Color::hex(0x9c9c9c);
+const FAINT: Color = Color::hex(0x5e5e5e);
+const SILVER: Color = Color::hex(0xc7ccd4);
+const GREEN: Color = Color::hex(0x8fc29b);
+const RED: Color = Color::hex(0xff6b6b);
+const AMBER: Color = Color::hex(0xe0b45f);
+/// Window close button under the pointer.
+const CLOSE_HOVER: Color = Color::hex(0xc94545);
 
+// Code colors.
+const KEYWORD: Color = Color::hex(0xc8a2d8);
+const FUNCTION: Color = Color::hex(0x9cc4e4);
+const PLAIN: Color = Color::hex(0xd6d6d6);
+const STRING: Color = Color::hex(0xa9c995);
+const CONSTANT: Color = Color::hex(0xe2b98a);
+const KIND: Color = Color::hex(0x8fcfc4);
+const COMMENT: Color = Color::hex(0x6e6e6e);
+const PUNCT: Color = Color::hex(0x9a9a9a);
+
+const TITLE_H: f32 = 38.0;
+const STATUS_H: f32 = 24.0;
+const EXPLORER_W: f32 = 236.0;
+const AGENT_W: f32 = 384.0;
+const TERMINAL_H: f32 = 212.0;
+/// Width of the minimap at the editor's right edge.
+const MINIMAP_W: f32 = 64.0;
+const TAB_H: f32 = 36.0;
+const CRUMBS_H: f32 = 26.0;
+const TREE_ROW: f32 = 22.0;
+const CODE_ROW: f32 = 20.0;
+/// Reading text in the agent pane.
+const BODY: f32 = 13.0;
+const BODY_LINE: f32 = 20.0;
+/// Inner margin of the agent pane.
+const PAD: f32 = 16.0;
+
+#[derive(Clone, Copy)]
 struct Icons {
-    sparkles: IconId,
-    grid: IconId,
-    zap: IconId,
-    play: IconId,
-    sliders: IconId,
-    terminal: IconId,
-    note: IconId,
-    info: IconId,
-    plus: IconId,
-    undo: IconId,
+    mark: IconId,
+    back: IconId,
+    forward: IconId,
     search: IconId,
-    star: IconId,
-    heart: IconId,
-    bell: IconId,
-    folder: IconId,
-    file: IconId,
+    panel_left: IconId,
+    panel_bottom: IconId,
+    panel_right: IconId,
     settings: IconId,
-    cloud: IconId,
-    check: IconId,
-    palette: IconId,
-}
-
-static ICONS: OnceLock<Icons> = OnceLock::new();
-
-fn icons() -> &'static Icons {
-    ICONS.get().expect("icons are loaded in App::init")
-}
-
-fn load_icons(assets: &Assets) {
-    let get = |name: &str| assets.icons.get(name).unwrap_or_else(|| panic!("missing Lucide icon {name:?}"));
-    let _ = ICONS.set(Icons {
-        sparkles: get("sparkles"),
-        grid: get("layout-grid"),
-        zap: get("zap"),
-        play: get("play"),
-        sliders: get("sliders-horizontal"),
-        terminal: get("terminal"),
-        note: get("file-text"),
-        info: get("info"),
-        plus: get("plus"),
-        undo: get("undo-2"),
-        search: get("search"),
-        star: get("star"),
-        heart: get("heart"),
-        bell: get("bell"),
-        folder: get("folder"),
-        file: get("file"),
-        settings: get("settings"),
-        cloud: get("cloud"),
-        check: get("check"),
-        palette: get("palette"),
-    });
+    minimize: IconId,
+    maximize: IconId,
+    close: IconId,
+    files: IconId,
+    git: IconId,
+    debug: IconId,
+    extensions: IconId,
+    ellipsis: IconId,
+    split: IconId,
+    plus: IconId,
+    history: IconId,
+    trash: IconId,
+    read: IconId,
+    terminal: IconId,
+    errors: IconId,
+    warnings: IconId,
+    bell: IconId,
+    sync: IconId,
+    image: IconId,
+    send: IconId,
 }
 
 // ---------------------------------------------------------------------------
-// Dock tabs
+// Files
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Tab {
-    Widgets,
-    Files,
-    Effects,
-    Motion,
-    Inspector,
-    Console,
-    Note(usize),
+#[derive(Clone, Copy, PartialEq)]
+enum Lang {
+    Ts,
+    Tsx,
+    Json,
+    Md,
+    Ignore,
 }
 
-const NOTE_TITLES: [&str; 8] = ["Note 1", "Note 2", "Note 3", "Note 4", "Note 5", "Note 6", "Note 7", "Note 8"];
-
-impl DockTab for Tab {
-    fn title(&self) -> &str {
+impl Lang {
+    /// The file icon: a short tag in the language's color.
+    fn tag(self) -> (&'static str, Color) {
         match self {
-            Tab::Widgets => "Widgets",
-            Tab::Files => "Files",
-            Tab::Effects => "Effects",
-            Tab::Motion => "Motion",
-            Tab::Inspector => "Inspector",
-            Tab::Console => "Console",
-            Tab::Note(n) => NOTE_TITLES[n % NOTE_TITLES.len()],
+            Lang::Ts => ("TS", Color::hex(0x6aa1d8)),
+            Lang::Tsx => ("TSX", Color::hex(0x6cc2d4)),
+            Lang::Json => ("{}", Color::hex(0xd8b45f)),
+            Lang::Md => ("MD", Color::hex(0x8f9fd0)),
+            Lang::Ignore => ("◆", Color::hex(0x8c8c8c)),
         }
     }
-    fn icon(&self) -> Option<IconId> {
-        let i = icons();
-        Some(match self {
-            Tab::Widgets => i.grid,
-            Tab::Files => i.folder,
-            Tab::Effects => i.sparkles,
-            Tab::Motion => i.play,
-            Tab::Inspector => i.sliders,
-            Tab::Console => i.terminal,
-            Tab::Note(_) => i.note,
-        })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Git {
+    Clean,
+    Modified,
+    Untracked,
+}
+
+impl Git {
+    fn letter(self) -> Option<(&'static str, Color)> {
+        match self {
+            Git::Clean => None,
+            Git::Modified => Some(("M", AMBER)),
+            Git::Untracked => Some(("U", GREEN)),
+        }
     }
-    /// Widgets stays; everything else can be closed (and reopened from the top bar).
-    fn closable(&self) -> bool {
-        *self != Tab::Widgets
+}
+
+/// One row of the explorer: a folder (`lang` None) or a file, `depth` levels in.
+struct Node {
+    depth: u8,
+    name: &'static str,
+    lang: Option<Lang>,
+    git: Git,
+}
+
+const fn folder(depth: u8, name: &'static str, git: Git) -> Node {
+    Node { depth, name, lang: None, git }
+}
+
+const fn file(depth: u8, name: &'static str, lang: Lang, git: Git) -> Node {
+    Node { depth, name, lang: Some(lang), git }
+}
+
+const TREE: &[Node] = &[
+    folder(0, "src", Git::Modified),
+    folder(1, "net", Git::Modified),
+    file(2, "backoff.ts", Lang::Ts, Git::Modified),
+    file(2, "socket.ts", Lang::Ts, Git::Clean),
+    file(2, "stream.test.ts", Lang::Ts, Git::Untracked),
+    file(2, "stream.ts", Lang::Ts, Git::Modified),
+    folder(1, "store", Git::Clean),
+    file(2, "index.ts", Lang::Ts, Git::Clean),
+    file(2, "sessions.ts", Lang::Ts, Git::Clean),
+    folder(1, "ui", Git::Clean),
+    file(2, "session-list.tsx", Lang::Tsx, Git::Clean),
+    file(2, "sidebar.tsx", Lang::Tsx, Git::Clean),
+    file(1, "main.ts", Lang::Ts, Git::Clean),
+    folder(0, "tests", Git::Clean),
+    file(1, "setup.ts", Lang::Ts, Git::Clean),
+    file(0, ".gitignore", Lang::Ignore, Git::Clean),
+    file(0, "package.json", Lang::Json, Git::Clean),
+    file(0, "README.md", Lang::Md, Git::Clean),
+    file(0, "tsconfig.json", Lang::Json, Git::Clean),
+];
+
+/// The files open in tabs: name, language, the folders above it (breadcrumbs).
+const TABS: [(&str, Lang, &[&str]); 3] =
+    [("stream.ts", Lang::Ts, &["src", "net"]), ("backoff.ts", Lang::Ts, &["src", "net"]), ("sidebar.tsx", Lang::Tsx, &["src", "ui"])];
+
+use LineMark::{Added, Deleted, None as Same};
+
+/// The last line (0-based) of the edit's second hunk in `STREAM`: Undo and Keep go under it.
+const HUNK_END: usize = 13;
+
+/// `src/net/stream.ts` with the agent's edit: two hunks.
+const STREAM: &[(&str, LineMark)] = &[
+    ("import { backoff } from \"./backoff\"", Same),
+    ("import type { EventStream } from \"./socket\"", Same),
+    ("", Same),
+    ("/** No event or heartbeat for this long: the connection is gone. */", Added),
+    ("const QUIET_MS = 25_000", Added),
+    ("", Added),
+    ("export function watch(stream: EventStream, reconnect: () => void) {", Same),
+    ("  stream.onerror = () => reconnect()", Deleted),
+    ("  let timer = setTimeout(fire, QUIET_MS)", Added),
+    ("  stream.onmessage = () => {", Added),
+    ("    clearTimeout(timer)", Added),
+    ("    timer = setTimeout(fire, QUIET_MS)", Added),
+    ("  }", Added),
+    ("  stream.onerror = fire", Added),
+    ("", Same),
+    ("  function fire() {", Same),
+    ("    clearTimeout(timer)", Same),
+    ("    stream.close()", Same),
+    ("    backoff.next().then(reconnect)", Same),
+    ("  }", Same),
+    ("}", Same),
+    ("", Same),
+    ("export function open(url: string): EventStream {", Same),
+    ("  const stream = new EventSource(url, { withCredentials: true })", Same),
+    ("  watch(stream, () => open(url))", Same),
+    ("  return stream", Same),
+    ("}", Same),
+];
+
+const BACKOFF: &[(&str, LineMark)] = &[
+    ("/** Exponential backoff with jitter; a steady minute resets it. */", Same),
+    ("export const backoff = {", Same),
+    ("  delay: 500,", Same),
+    ("", Same),
+    ("  next(): Promise<void> {", Same),
+    ("    const wait = this.delay * (0.5 + Math.random())", Same),
+    ("    this.delay = Math.min(this.delay * 2, 30_000)", Same),
+    ("    return new Promise((done) => setTimeout(done, wait))", Same),
+    ("  },", Same),
+    ("", Same),
+    ("  reset() {", Same),
+    ("    this.delay = 500", Same),
+    ("  },", Same),
+    ("}", Same),
+];
+
+const SIDEBAR: &[(&str, LineMark)] = &[
+    ("import { useSessions } from \"../store/sessions\"", Same),
+    ("import { SessionRow } from \"./session-list\"", Same),
+    ("", Same),
+    ("export function Sidebar() {", Same),
+    ("  const sessions = useSessions((s) => s.recent)", Same),
+    ("  return (", Same),
+    ("    <nav className=\"sidebar\">", Same),
+    ("      {sessions.map((s) => (", Same),
+    ("        <SessionRow key={s.id} session={s} />", Same),
+    ("      ))}", Same),
+    ("    </nav>", Same),
+    ("  )", Same),
+    ("}", Same),
+];
+
+/// What became of the agent's edit.
+#[derive(Clone, Copy, PartialEq)]
+enum Edit {
+    Pending,
+    Kept,
+    Undone,
+}
+
+/// Highlighted lines with diff marks, as the code views show them.
+struct Code {
+    lines: Vec<(Vec<(&'static str, Color)>, LineMark)>,
+}
+
+impl Code {
+    fn new(src: &[(&'static str, LineMark)]) -> Code {
+        Code { lines: src.iter().map(|&(text, mark)| (highlight(text), mark)).collect() }
     }
+
+    /// `src` once the edit is settled: kept (added lines stay) or undone (deleted ones come back).
+    fn settled(src: &[(&'static str, LineMark)], keep: bool) -> Code {
+        let gone = if keep { Deleted } else { Added };
+        Code { lines: src.iter().filter(|l| l.1 != gone).map(|&(text, _)| (highlight(text), Same)).collect() }
+    }
+}
+
+impl TextLines for Code {
+    fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+    fn spans(&self, index: usize, out: &mut LineSink<'_, '_>) {
+        for &(text, color) in &self.lines[index].0 {
+            out.span(text, color);
+        }
+    }
+    fn mark(&self, index: usize) -> LineMark {
+        self.lines[index].1
+    }
+}
+
+/// A small TypeScript highlighter: comments, strings, numbers, keywords, calls, types.
+fn highlight(line: &'static str) -> Vec<(&'static str, Color)> {
+    const KEYWORDS: &[&str] = &[
+        "import", "from", "export", "function", "const", "let", "return", "new", "type", "this", "void", "if", "else", "await", "async",
+    ];
+    const CONSTANTS: &[&str] = &["true", "false", "null", "undefined"];
+    let mut out = Vec::new();
+    let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") {
+        out.push((&line[..indent], PLAIN));
+        out.push((trimmed, COMMENT));
+        return out;
+    }
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        let c = b[i];
+        let color = if c == b'"' || c == b'\'' || c == b'`' {
+            i += 1;
+            while i < b.len() && b[i] != c {
+                i += 1;
+            }
+            i = (i + 1).min(b.len());
+            STRING
+        } else if c.is_ascii_digit() {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
+                i += 1;
+            }
+            CONSTANT
+        } else if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            if KEYWORDS.contains(&word) {
+                KEYWORD
+            } else if CONSTANTS.contains(&word) || (word.len() > 1 && word.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')) {
+                CONSTANT
+            } else if line[i..].starts_with('(') {
+                FUNCTION
+            } else if word.as_bytes()[0].is_ascii_uppercase() {
+                KIND
+            } else {
+                PLAIN
+            }
+        } else if c == b' ' {
+            while i < b.len() && b[i] == b' ' {
+                i += 1;
+            }
+            PLAIN
+        } else if line[i..].starts_with("=>") {
+            i += 2;
+            KEYWORD
+        } else {
+            i += line[i..].chars().next().map_or(1, char::len_utf8);
+            PUNCT
+        };
+        out.push((&line[start..i], color));
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
-// State
+// The terminal's output
 
-struct Widgets {
-    seg: usize,
-    on: bool,
-    chips: [bool; 3],
-    combo: usize,
-    text: String,
-    search: String,
-    number: f64,
-    opacity: f64,
-    selected: usize,
-    wrap: bool,
-    indent: u8,
-    volume: f32,
+const PROMPT: &str = "PS C:\\code\\lumen> ";
+const T0: &[(&str, Color)] = &[(PROMPT, MUTED), ("pnpm test net", TEXT)];
+const T2: &[(&str, Color)] = &[(" ✓ ", GREEN), ("src/net/stream.test.ts ", SECONDARY), ("(6 tests) 312ms", MUTED)];
+const T3: &[(&str, Color)] = &[(" ✓ ", GREEN), ("src/net/backoff.test.ts ", SECONDARY), ("(4 tests) 18ms", MUTED)];
+const T4: &[(&str, Color)] = &[(" ✓ ", GREEN), ("src/ui/sidebar.test.tsx ", SECONDARY), ("(9 tests) 96ms", MUTED)];
+const T5: &[(&str, Color)] = &[(" Test Files  ", MUTED), ("3 passed", GREEN), (" (3)", MUTED)];
+const T6: &[(&str, Color)] = &[("      Tests  ", MUTED), ("19 passed", GREEN), (" (19)", MUTED), ("   1.42s", FAINT)];
+const T8: &[(&str, Color)] = &[(PROMPT, MUTED)];
+
+fn terminal_lines() -> Vec<StyledLine<'static>> {
+    let blank = StyledLine::plain("");
+    vec![
+        StyledLine::pieces(T0),
+        blank,
+        StyledLine::pieces(T2),
+        StyledLine::pieces(T3),
+        StyledLine::pieces(T4),
+        blank,
+        StyledLine::pieces(T5),
+        StyledLine::pieces(T6),
+        StyledLine::pieces(T8),
+    ]
 }
 
-/// One row of the Files table; its texts are made once, not every frame.
-struct FileRow {
-    id: usize,
-    name: String,
-    folder: bool,
-    size: u64,
-    size_text: String,
-    kind: &'static str,
-    /// Minutes ago.
-    modified: u32,
-    modified_text: String,
+// ---------------------------------------------------------------------------
+// The conversation
+
+/// A piece of a paragraph: plain, semibold, or inline code.
+#[derive(Clone, Copy)]
+enum Run {
+    Text(&'static str),
+    Strong(&'static str),
+    Code(&'static str),
 }
 
-struct Files {
-    table: TableState,
-    rows: Vec<FileRow>,
-    opened: String,
-}
+const ASK: &str = "The event stream drops after the laptop sleeps, and the sidebar stops updating. Can you fix it?";
+const FINDING: &[Run] = &[
+    Run::Text("The server sends a heartbeat every "),
+    Run::Strong("10 seconds"),
+    Run::Text(", but "),
+    Run::Code("stream.ts"),
+    Run::Text(" only reconnects on an "),
+    Run::Code("error"),
+    Run::Text(" event. After sleep the socket is half-open, so it never comes."),
+];
+const PLAN: &[Run] = &[
+    Run::Text("I'll treat silence as failure: no event for "),
+    Run::Strong("25 s"),
+    Run::Text(" closes the stream and reconnects with backoff."),
+];
 
-impl Files {
-    fn new() -> Files {
-        const STEMS: [&str; 12] = ["main", "lib", "dock", "table", "render", "text", "window", "style", "anim", "input", "paint", "layout"];
-        const KINDS: [(&str, &str); 6] =
-            [("rs", "Rust source"), ("md", "Markdown"), ("toml", "TOML"), ("png", "PNG image"), ("wgsl", "WGSL shader"), ("json", "JSON")];
-        let rows = (0..2000)
-            .map(|k| {
-                let folder = k % 17 == 0;
-                let (ext, kind) = KINDS[(k * 7) % KINDS.len()];
-                let size = if folder { 0 } else { (k as u64 * 7919) % 900_000 + 120 };
-                let modified = ((k * 104_729) % 60_000) as u32;
-                FileRow {
-                    id: k,
-                    name: if folder { format!("{}_{k}", STEMS[k % 12]) } else { format!("{}_{k}.{ext}", STEMS[(k * 5) % 12]) },
-                    folder,
-                    size,
-                    size_text: if folder { "—".to_string() } else { format_size(size) },
-                    kind: if folder { "Folder" } else { kind },
-                    modified,
-                    modified_text: match modified {
-                        m if m < 60 => format!("{m} min ago"),
-                        m if m < 60 * 24 => format!("{} h ago", m / 60),
-                        m => format!("{} days ago", m / (60 * 24)),
-                    },
-                }
-            })
-            .collect();
-        Files { table: TableState::new(), rows, opened: String::new() }
-    }
+/// The agent's edit, as its card in the conversation shows it.
+const CARD: &[(&str, LineMark)] = &[
+    ("  stream.onerror = () => reconnect()", Deleted),
+    ("  let timer = setTimeout(fire, QUIET_MS)", Added),
+    ("  stream.onmessage = () => {", Added),
+    ("    clearTimeout(timer)", Added),
+    ("    timer = setTimeout(fire, QUIET_MS)", Added),
+];
 
-    /// Sorts the rows the way the table says, keeping the same file selected (and in view).
-    fn sort(&mut self) {
-        let Some((column, order)) = self.table.sort() else { return };
-        let selected = self.table.selected().map(|i| self.rows[i].id);
-        self.rows.sort_by(|a, b| {
-            let o = match column {
-                0 => a.name.cmp(&b.name),
-                1 => a.size.cmp(&b.size),
-                2 => a.kind.cmp(b.kind),
-                _ => a.modified.cmp(&b.modified),
-            };
-            if order == SortOrder::Descending { o.reverse() } else { o }
-        });
-        self.table.set_selected(selected.and_then(|id| self.rows.iter().position(|r| r.id == id)));
-        if let Some(row) = self.table.selected() {
-            self.table.reveal(row);
-        }
-    }
-}
-
-fn format_size(bytes: u64) -> String {
-    match bytes {
-        b if b < 1024 => format!("{b} B"),
-        b if b < 1024 * 1024 => format!("{:.1} KB", b as f64 / 1024.0),
-        b => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
-    }
-}
-
-struct Anims {
-    /// Live looping animations (pulses, shimmer, spinner).
-    live: bool,
-    moved: bool,
-    items: [bool; 4],
-    /// 0..1 loop over 1.6 s, eased in and out (pulsing glow).
-    pulse: Keyframes<f32>,
-    /// 0..1 linear loop (shimmer sweep, spinner phase, hue rotation).
-    phase: Keyframes<f32>,
-}
+// ---------------------------------------------------------------------------
+// The app
 
 struct Showcase {
-    dock: DockState<Tab>,
-    closed: Vec<Tab>,
-    next_note: usize,
-    w: Widgets,
-    files: Files,
-    a: Anims,
-    show_about: bool,
-    toast_until: f64,
-    toast: &'static str,
-    fps: Fps,
-}
-
-/// Frames actually drawn per second. The app only redraws on input or animation, so after
-/// a pause the readout says "idle" (redrawing on demand) instead of showing a stale rate.
-#[derive(Default)]
-struct Fps {
-    window_start: f64,
-    last_frame: f64,
-    frames: u32,
-    ui_time: f32,
-    fps: f32,
-    ui_ms: f32,
-    text: String,
-}
-
-impl Fps {
-    fn frame(&mut self, now: f64, ui_secs: f32) {
-        // A gap means the app was idle: start a fresh measurement window.
-        if now - self.last_frame > 0.5 {
-            self.window_start = now;
-            self.frames = 0;
-            self.ui_time = 0.0;
-            self.fps = 0.0;
-        }
-        self.last_frame = now;
-        self.frames += 1;
-        self.ui_time += ui_secs;
-        let elapsed = now - self.window_start;
-        if elapsed >= 0.5 {
-            self.fps = (self.frames as f64 / elapsed) as f32;
-            self.ui_ms = self.ui_time * 1000.0 / self.frames as f32;
-            self.window_start = now;
-            self.frames = 0;
-            self.ui_time = 0.0;
-        }
-        self.text.clear();
-        if self.fps == 0.0 {
-            let _ = write!(self.text, "idle  ui {:.2} ms", ui_secs * 1000.0);
-        } else {
-            let _ = write!(self.text, "{:.0} fps  ui {:.2} ms", self.fps, self.ui_ms);
-        }
-    }
+    icons: Option<Icons>,
+    medium: FontId,
+    /// Per explorer row: the folder is open.
+    open: Vec<bool>,
+    /// The tab in front (into `TABS`).
+    tab: usize,
+    edit: Edit,
+    /// `stream.ts` while the edit waits, kept and undone; then the other tabs.
+    stream: [Code; 3],
+    others: [Code; 2],
+    card: Code,
+    terminal: Vec<StyledLine<'static>>,
+    prompt: String,
+    sent: Vec<String>,
+    explorer: bool,
+    panel: bool,
+    agent: bool,
 }
 
 impl Showcase {
-    /// The floating dock window starts near the bottom-right corner of a `screen`-sized window.
-    fn new(screen: (f32, f32)) -> Showcase {
-        let mut dock = DockState::new(vec![Tab::Widgets, Tab::Files, Tab::Effects, Tab::Motion]);
-        dock.add_floating(vec![Tab::Inspector, Tab::Console], Rect::from_xywh(screen.0 - 420.0, screen.1 - 420.0, 380.0, 320.0));
+    fn new() -> Showcase {
         Showcase {
-            dock,
-            closed: Vec::new(),
-            next_note: 0,
-            w: Widgets {
-                seg: 1,
-                on: true,
-                chips: [true, false, true],
-                combo: 0,
-                text: "Hello, plume".to_string(),
-                search: String::new(),
-                number: 42.0,
-                opacity: 0.8,
-                selected: 0,
-                wrap: true,
-                indent: 1,
-                volume: 0.6,
+            icons: None,
+            medium: FontId::UI_SEMIBOLD,
+            // Everything open but `store` and `tests`.
+            open: TREE.iter().map(|n| !matches!(n.name, "store" | "tests")).collect(),
+            tab: 0,
+            edit: Edit::Pending,
+            stream: [Code::new(STREAM), Code::settled(STREAM, true), Code::settled(STREAM, false)],
+            others: [Code::new(BACKOFF), Code::new(SIDEBAR)],
+            card: Code::new(CARD),
+            terminal: terminal_lines(),
+            prompt: String::new(),
+            sent: Vec::new(),
+            explorer: true,
+            panel: true,
+            agent: true,
+        }
+    }
+
+    fn code(&self) -> &Code {
+        match self.tab {
+            0 => match self.edit {
+                Edit::Pending => &self.stream[0],
+                Edit::Kept => &self.stream[1],
+                Edit::Undone => &self.stream[2],
             },
-            files: Files::new(),
-            a: Anims {
-                live: true,
-                moved: false,
-                items: [true; 4],
-                pulse: Keyframes {
-                    frames: vec![(0.0, 0.0, Easing::Linear), (0.8, 1.0, Easing::InOutCubic), (1.6, 0.0, Easing::InOutCubic)],
-                    repeat: Repeat::Loop,
-                },
-                phase: Keyframes { frames: vec![(0.0, 0.0, Easing::Linear), (2.0, 1.0, Easing::Linear)], repeat: Repeat::Loop },
-            },
-            show_about: true,
-            toast_until: 0.0,
-            toast: "",
-            fps: Fps::default(),
+            t => &self.others[t - 1],
         }
     }
 }
 
 impl App for Showcase {
     fn init(&mut self, assets: &mut Assets) {
-        load_icons(assets);
+        assets.fonts.set_font(FontId::UI, include_bytes!("assets/dove/Inter-Regular.ttf").to_vec());
+        assets.fonts.set_font(FontId::UI_SEMIBOLD, include_bytes!("assets/dove/Inter-SemiBold.ttf").to_vec());
+        assets.fonts.set_font(FontId::MONO, include_bytes!("assets/dove/JetBrainsMono-Regular.ttf").to_vec());
+        self.medium = assets.fonts.add_font(include_bytes!("assets/dove/Inter-Medium.ttf").to_vec());
+        let icon = |name: &str| assets.icons.get(name).unwrap_or_else(|| panic!("missing Lucide icon {name}"));
+        self.icons = Some(Icons {
+            mark: icon("sparkles"),
+            back: icon("arrow-left"),
+            forward: icon("arrow-right"),
+            search: icon("search"),
+            panel_left: icon("panel-left"),
+            panel_bottom: icon("panel-bottom"),
+            panel_right: icon("panel-right"),
+            settings: icon("settings"),
+            minimize: icon("minus"),
+            maximize: icon("square"),
+            close: icon("x"),
+            files: icon("copy"),
+            git: icon("git-branch"),
+            debug: icon("bug"),
+            extensions: icon("layout-grid"),
+            ellipsis: icon("ellipsis"),
+            split: icon("columns-2"),
+            plus: icon("plus"),
+            history: icon("history"),
+            trash: icon("trash-2"),
+            read: icon("file-text"),
+            terminal: icon("terminal"),
+            errors: icon("circle-x"),
+            warnings: icon("triangle-alert"),
+            bell: icon("bell"),
+            sync: icon("refresh-cw"),
+            image: icon("image"),
+            send: icon("arrow-up"),
+        });
     }
 
     fn ui(&mut self, ui: &mut Ui) {
-        let start = Instant::now();
+        if ui.style().bg != BG {
+            *ui.style_mut() = Style { bg: BG, panel: EDITOR, ..Style::graphite() };
+        }
+        let Some(icons) = self.icons else { return };
         let screen = ui.screen_rect();
-        let (bar, rest) = screen.split_top(46.0);
-        top_bar(ui, self, bar);
+        ui.painter().rect(screen, 0.0, BG);
 
-        let Showcase { dock, w, files, a, .. } = self;
-        let out = ui.dock_area(dock, rest.expand(-1.0), |ui, tab| match *tab {
-            Tab::Widgets => widgets_pane(ui, w),
-            Tab::Files => files_pane(ui, files),
-            Tab::Effects => effects_pane(ui, a),
-            Tab::Motion => motion_pane(ui, a),
-            Tab::Inspector => inspector_pane(ui, w),
-            Tab::Console => console_pane(ui),
-            Tab::Note(n) => {
-                ui.heading(NOTE_TITLES[n % NOTE_TITLES.len()]);
-                ui.label_muted("A floating dock container: drag its title onto any pane or edge.");
-            }
-        });
-        if !out.closed.is_empty() {
-            self.closed.extend(out.closed);
-            self.toast("Tab closed. \"Reopen\" brings it back.", ui);
+        let (title, rest) = screen.split_top(TITLE_H);
+        let body = Rect::from_min_max(rest.min, vec2(rest.max.x, rest.max.y - STATUS_H));
+        let status = Rect::from_min_max(vec2(rest.min.x, body.max.y), rest.max);
+
+        // Columns: explorer | editor (over the terminal) | agent.
+        let explorer_w = if self.explorer { EXPLORER_W } else { 0.0 };
+        let agent_w = if self.agent { AGENT_W } else { 0.0 };
+        let explorer = Rect::from_min_size(body.min, vec2(explorer_w, body.height()));
+        let agent = Rect::from_min_max(vec2(body.max.x - agent_w, body.min.y), body.max);
+        let center = Rect::from_min_max(vec2(explorer.max.x, body.min.y), vec2(agent.min.x, body.max.y));
+        let terminal_h = if self.panel { TERMINAL_H } else { 0.0 };
+        let editor = Rect::from_min_max(center.min, vec2(center.max.x, center.max.y - terminal_h));
+        let terminal = Rect::from_min_max(vec2(center.min.x, editor.max.y), center.max);
+
+        title_bar(ui, self, &icons, title);
+        if self.explorer {
+            explorer_pane(ui, self, &icons, explorer);
         }
-
-        let i = icons();
-        let mut open = self.show_about;
-        let mut toast = false;
-        Window::new("About plume")
-            .icon(i.info)
-            .open(&mut open)
-            .motion(Motion::BOUNCY)
-            .default_rect(Rect::from_xywh(screen.max.x - 470.0, 80.0, 410.0, 210.0))
-            .show(ui, |ui| {
-                ui.label_strong("A GPU UI library for Rust");
-                ui.label_muted("Windows pop in with a spring and fade out on close.");
-                ui.label_muted("Drag a window near an edge or another window: it snaps.");
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.primary_button_icon(i.bell, "Show toast").clicked {
-                        toast = true;
-                    }
-                });
-            });
-        self.show_about = open;
-        if toast {
-            self.toast("Presence: slides in, fades out, then costs nothing.", ui);
+        editor_pane(ui, self, &icons, editor);
+        if self.panel {
+            terminal_pane(ui, self, &icons, terminal);
         }
-        toast_overlay(ui, self);
-
-        // FPS readout (top-right). Measures this frame's UI build time; the number for the
-        // previous frames is shown, so the readout itself never forces an extra redraw.
-        let st = ui.style().clone();
-        let r = Rect::from_min_max(vec2(bar.max.x - 260.0, bar.min.y), vec2(bar.max.x - 14.0, bar.max.y));
-        ui.paint_text(r, Align::Right, &self.fps.text, FontId::MONO, 12.0, st.text_muted);
-        self.fps.frame(ui.input().time, start.elapsed().as_secs_f32());
-    }
-}
-
-impl Showcase {
-    fn toast(&mut self, text: &'static str, ui: &mut Ui) {
-        self.toast = text;
-        self.toast_until = ui.input().time + 2.5;
-        ui.request_repaint();
+        if self.agent {
+            agent_pane(ui, self, &icons, agent);
+        }
+        status_bar(ui, self, &icons, status);
+        resize_edges(ui, screen);
     }
 }
 
 // ---------------------------------------------------------------------------
-// Top bar
+// Title bar
 
-fn top_bar(ui: &mut Ui, s: &mut Showcase, bar: Rect) {
-    let st = ui.style().clone();
-    let i = icons();
-    ui.painter().rect(bar, 0.0, st.bg);
-    ui.painter().rect(Rect::from_xywh(bar.min.x, bar.max.y - 1.0, bar.width(), 1.0), 0.0, st.border);
+fn title_bar(ui: &mut Ui, s: &mut Showcase, i: &Icons, r: Rect) {
+    // The bar moves the window (registered first: everything on it takes input above it).
+    let drag = ui.interact(r, ui.make_id("title_drag"), Sense::CLICK_AND_DRAG);
+    if drag.drag_started {
+        ui.window_command(WindowCommand::StartDrag);
+    }
+    if drag.double_clicked {
+        ui.window_command(WindowCommand::ToggleMaximize);
+    }
+    ui.painter().rect(Rect::from_xywh(r.min.x, r.max.y - 1.0, r.width(), 1.0), 0.0, LINE);
+    let mid = r.center().y;
+    ui.paint_icon(vec2(r.min.x + 22.0, mid), 15.0, i.mark, SILVER);
 
-    // Glowing logo: icon + wordmark rendered into an effect layer with a pulsing glow.
-    let pulse = if s.a.live { ui.keyframes("logo_pulse", &s.a.pulse) } else { 0.5 };
-    let logo = Rect::from_xywh(bar.min.x + 14.0, bar.min.y, 150.0, bar.height());
-    let p = ui.painter();
-    p.push_effect(Effect {
-        glow: Some(Glow { color: Some(ORANGE), radius: 8.0 + 6.0 * pulse, intensity: 0.8 + 0.8 * pulse, over: false }),
-        ..Effect::new(logo)
-    });
-    ui.paint_icon(vec2(logo.min.x + 10.0, logo.center().y), 18.0, i.sparkles, ORANGE);
-    ui.paint_text(Rect::from_min_max(logo.min + vec2(28.0, 0.0), logo.max), Align::Left, "plume showcase", FontId::UI_SEMIBOLD, 15.0, st.text);
-    ui.painter().pop_effect();
+    // The menus.
+    let mut x = r.min.x + 40.0;
+    for menu in ["File", "Edit", "Selection", "View", "Go", "Run", "Terminal", "Help"] {
+        let w = ui.text_width(menu, FontId::UI, 12.5) + 16.0;
+        let cell = Rect::from_xywh(x, mid - 12.0, w, 24.0);
+        let hover = hover_fill(ui, cell, ("menu", menu), 5.0);
+        ui.paint_text(cell, Align::Center, menu, FontId::UI, 12.5, MUTED.lerp(TEXT, hover));
+        x += w;
+    }
 
-    let row = Rect::from_min_max(vec2(logo.max.x + 12.0, bar.min.y + 7.0), vec2(bar.max.x - 12.0, bar.max.y - 7.0));
-    ui.child(row, |ui| {
-        ui.horizontal(|ui| {
-            if ui.toolbar_button_icon(i.plus, "New note").clicked {
-                let n = s.next_note;
-                s.next_note += 1;
-                let off = 28.0 * (n % 6) as f32;
-                s.dock.add_floating(vec![Tab::Note(n)], Rect::from_xywh(320.0 + off, 140.0 + off, 300.0, 200.0));
-            }
-            let reopen = ui.toolbar_button_icon(i.undo, "Reopen");
-            if reopen.clicked {
-                let root = s.dock.root_id();
-                for tab in s.closed.drain(..) {
-                    s.dock.push_tab(root, tab);
-                }
-            }
-            ui.tooltip(&reopen, "Reopen closed tabs in the main dock area");
-            if ui.toolbar_button_icon(i.info, "About").clicked {
-                s.show_about = !s.show_about;
-            }
-            ui.separator();
-            ui.chip_icon(&mut s.a.live, i.zap, "Live");
-            let mut pace = Pace::ALL.iter().position(|&p| p == ui.style().pace).unwrap_or(1);
-            let r = ui.segmented(&mut pace, &["Calm", "Balanced", "Fast"]);
-            ui.style_mut().pace = Pace::ALL[pace];
-            ui.tooltip(&r, "Style::pace: calm stretches every transition, fast turns them off");
-        });
-    });
+    // Back, forward and the command center, between the menus and what's on the right (window
+    // buttons, settings, layout toggles); left out when there's no room for them.
+    let left = x + 8.0 + 2.0 * 26.0 + 8.0;
+    let right_edge = r.max.x - 3.0 * 46.0 - 10.0 - 36.0 - 3.0 * 28.0 - 8.0;
+    let width = 320.0f32.min(right_edge - left);
+    if width >= 160.0 {
+        let cx = r.center().x.clamp(left + width * 0.5, right_edge - width * 0.5);
+        let search = Rect::from_center_size(vec2(cx, mid), vec2(width, 26.0));
+        for (k, icon) in [i.back, i.forward].into_iter().enumerate() {
+            let c = vec2(search.min.x - 46.0 + k as f32 * 26.0, mid);
+            icon_button(ui, Rect::from_center_size(c, vec2(24.0, 24.0)), icon, 14.0, ("nav", k), MUTED);
+        }
+        let resp = ui.interact(search, ui.make_id("command_center"), Sense::CLICK);
+        let hover = ui.animate_bool("command_center_hover", resp.hovered);
+        ui.painter().rect_bordered(search, 7.0, RAISED.lerp(HOVER, hover), 1.0, LINE_STRONG);
+        let label = "lumen";
+        let w = ui.text_width(label, FontId::UI, 12.5);
+        let icon_x = search.center().x - (w + 22.0) * 0.5 + 6.0;
+        ui.paint_icon(vec2(icon_x, mid), 13.0, i.search, MUTED);
+        ui.paint_text(Rect::from_xywh(icon_x + 14.0, search.min.y, w + 4.0, search.height()), Align::Left, label, FontId::UI, 12.5, SECONDARY);
+    }
+
+    // Window buttons, then the layout toggles and settings.
+    let mut right = r.max.x;
+    for (command, icon, size) in [(WindowCommand::Close, i.close, 16.0), (WindowCommand::ToggleMaximize, i.maximize, 12.0), (WindowCommand::Minimize, i.minimize, 16.0)] {
+        let cell = Rect::from_min_max(vec2(right - 46.0, r.min.y), vec2(right, r.max.y - 1.0));
+        let id = ui.make_id(("window", icon));
+        let resp = ui.interact(cell, id, Sense::CLICK);
+        let hover = ui.animate_bool(id, resp.hovered);
+        let close = command == WindowCommand::Close;
+        if hover > 0.0 {
+            ui.painter().rect(cell, 0.0, if close { CLOSE_HOVER } else { HOVER }.with_alpha(hover));
+        }
+        ui.paint_icon(cell.center(), size, icon, MUTED.lerp(TEXT, hover));
+        if resp.clicked {
+            ui.window_command(command);
+        }
+        right -= 46.0;
+    }
+    right -= 10.0;
+    let c = vec2(right - 14.0, mid);
+    icon_button(ui, Rect::from_center_size(c, vec2(26.0, 26.0)), i.settings, 15.0, "settings", MUTED);
+    right -= 36.0;
+    let toggles = [(i.panel_right, &mut s.agent), (i.panel_bottom, &mut s.panel), (i.panel_left, &mut s.explorer)];
+    for (k, (icon, on)) in toggles.into_iter().enumerate() {
+        let cell = Rect::from_center_size(vec2(right - 14.0 - k as f32 * 28.0, mid), vec2(26.0, 26.0));
+        let color = if *on { SECONDARY } else { FAINT };
+        if icon_button(ui, cell, icon, 15.0, ("layout", k), color).clicked {
+            *on = !*on;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Widgets
+// Explorer
 
-fn widgets_pane(ui: &mut Ui, w: &mut Widgets) {
-    let i = icons();
-    ui.scroll_area("widgets", |ui| {
-        ui.heading("Widgets");
-        ui.label_muted("Hover and press feedback, springs and sliding highlights are built in.");
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.button("Button");
-            ui.primary_button_icon(i.check, "Primary");
-            ui.button_icon(i.folder, "Open");
-            let r = ui.toolbar_button_icon(i.settings, "");
-            ui.tooltip(&r, "Icon-only toolbar button");
-            ui.toolbar_button_icon(i.search, "");
-        });
-        ui.segmented(&mut w.seg, &["Day", "Week", "Month", "Year"]);
-        ui.horizontal(|ui| {
-            ui.toggle(&mut w.on);
-            ui.label(if w.on { "Notifications on" } else { "Notifications off" });
-        });
-        ui.horizontal(|ui| {
-            ui.chip_icon(&mut w.chips[0], i.star, "Starred");
-            ui.chip_icon(&mut w.chips[1], i.heart, "Liked");
-            ui.chip(&mut w.chips[2], "Plain chip");
-        });
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut w.wrap, "Word wrap");
-            ui.radio_value(&mut w.indent, 0, "Tabs");
-            ui.radio_value(&mut w.indent, 1, "Spaces");
-        });
-        ui.horizontal(|ui| {
-            ui.label("Volume");
-            Slider::new(&mut w.volume, 0.0..=1.0).width(180.0).show(ui);
-        });
-        ui.combo(&mut w.combo, &["Claude Opus", "GPT", "DeepSeek", "A very long model name that gets truncated"]);
-        let field = TextEdit::new(&mut w.search).hint("Search…").padding_left(30.0).show(ui).rect;
-        let muted = ui.style().text_muted;
-        ui.paint_icon(vec2(field.min.x + 15.0, field.center().y), 14.0, i.search, muted);
-        ui.text_edit(&mut w.text);
+fn explorer_pane(ui: &mut Ui, s: &mut Showcase, i: &Icons, r: Rect) {
+    ui.painter().rect(Rect::from_xywh(r.max.x - 1.0, r.min.y, 1.0, r.height()), 0.0, LINE);
+    let r = Rect::from_min_max(r.min, vec2(r.max.x - 1.0, r.max.y));
 
-        ui.collapsing("Properties", true, |ui| {
-            ui.property("Count", |ui| ui.number_field(&mut w.number));
-            ui.property("Opacity", |ui| NumberField::new(&mut w.opacity).range(0.0, 1.0).speed(0.01).decimals(2).show(ui));
-        });
-        ui.collapsing("Files", false, |ui| {
-            for (k, name) in ["main.rs", "lib.rs", "Cargo.toml"].iter().enumerate() {
-                if ui.selectable_icon(w.selected == k, i.file, name).clicked {
-                    w.selected = k;
-                }
-            }
-        });
-        ui.separator();
-        ui.label_strong("Icons");
-        ui.horizontal(|ui| {
-            for (icon, color) in [(i.star, YELLOW), (i.heart, ORANGE), (i.bell, BLUE), (i.cloud, PURPLE), (i.check, GREEN), (i.palette, Color::WHITE)] {
-                ui.icon_colored(icon, 20.0, color);
-            }
-        });
-    });
-}
-
-const FILE_COLUMNS: [Column; 4] = [
-    Column::new("Name").width(260.0).min_width(120.0),
-    Column::new("Size").width(100.0).align(Align::Right),
-    Column::new("Kind").width(130.0),
-    Column::new("Modified"),
-];
-
-fn files_pane(ui: &mut Ui, f: &mut Files) {
-    let i = icons();
-    ui.heading("Files");
-    if f.opened.is_empty() {
-        ui.label_muted("2,000 rows; only the ones in view are built. Click a title to sort, drag an edge to resize.");
-    } else {
-        ui.label_muted(&f.opened);
-    }
-    ui.add_space(4.0);
-    let rows = &f.rows;
-    let muted = ui.style().text_muted;
-    let out = Table::new("files", &mut f.table, &FILE_COLUMNS).striped(true).show(ui, rows.len(), |ui, row, column| {
-        let r = &rows[row];
-        match column {
-            0 => {
-                ui.icon_colored(if r.folder { i.folder } else { i.file }, 15.0, muted);
-                ui.label(&r.name);
-            }
-            1 => {
-                ui.label_muted(&r.size_text);
-            }
-            2 => {
-                ui.label_muted(r.kind);
-            }
-            _ => {
-                ui.label_muted(&r.modified_text);
-            }
+    // The views, as tabs across the top: files, search, source control, debug, extensions.
+    let views = [i.files, i.search, i.git, i.debug, i.extensions];
+    for (k, icon) in views.into_iter().enumerate() {
+        let cell = Rect::from_xywh(r.min.x + 8.0 + k as f32 * 34.0, r.min.y + 6.0, 30.0, 28.0);
+        let active = k == 0;
+        if active {
+            ui.painter().rect(cell, 6.0, HOVER);
         }
-    });
-    if out.sort_changed {
-        f.sort();
-    }
-    if let Some(row) = out.activated {
-        f.opened = format!("Opened {} (double click or Enter)", f.rows[row].name);
-    }
-}
-
-fn inspector_pane(ui: &mut Ui, w: &mut Widgets) {
-    ui.label_strong("Selection");
-    ui.property("Count", |ui| NumberField::new(&mut w.number).suffix(" px").show(ui));
-    ui.property("Opacity", |ui| NumberField::new(&mut w.opacity).range(0.0, 1.0).speed(0.01).decimals(2).show(ui));
-    ui.property("Visible", |ui| ui.toggle(&mut w.on));
-    ui.property("Mode", |ui| ui.combo(&mut w.combo, &["Claude Opus", "GPT", "DeepSeek"]));
-}
-
-fn console_pane(ui: &mut Ui) {
-    const LINES: [&str; 12] = [
-        "$ cargo run --release --example showcase",
-        "   Compiling plume v0.1.0",
-        "    Finished `release` profile [optimized]",
-        "     Running `target/release/examples/showcase`",
-        "[ui] frame 1: 1 812 commands, 0 allocations",
-        "[ui] idle: no redraw requested",
-        "[dock] tab \"Motion\" moved to floating container",
-        "[dock] container docked into main (right)",
-        "[anim] 3 values moving",
-        "[anim] settled",
-        "[render] glyph atlas: 412 glyphs",
-        "[render] icon atlas epoch 2",
-    ];
-    ui.scroll_area("console", |ui| {
-        for line in LINES {
-            ui.label_mono(line);
+        icon_button(ui, cell, icon, 15.0, ("view", k), if active { TEXT } else { MUTED });
+        if k == 2 {
+            // Source control's count of changed files.
+            let badge = Rect::from_center_size(cell.center() + vec2(8.0, 6.0), vec2(13.0, 13.0));
+            ui.painter().rect(badge, 6.5, SILVER);
+            ui.paint_text(badge, Align::Center, "3", FontId::UI_SEMIBOLD, 8.5, BG);
         }
-    });
-}
+    }
+    let mut y = r.min.y + 40.0;
+    ui.painter().rect(Rect::from_xywh(r.min.x, y, r.width(), 1.0), 0.0, LINE);
 
-// ---------------------------------------------------------------------------
-// Effects
+    let head = Rect::from_xywh(r.min.x, y + 4.0, r.width(), 26.0);
+    ui.paint_text(head.translate(vec2(14.0, 0.0)), Align::Left, "EXPLORER", s.medium, 11.0, MUTED);
+    icon_button(ui, Rect::from_center_size(vec2(head.max.x - 18.0, head.center().y), vec2(22.0, 22.0)), i.ellipsis, 14.0, "explorer_more", MUTED);
+    y = head.max.y;
 
-/// A captioned card; returns its content rect.
-fn card(ui: &mut Ui, r: Rect, title: &str) -> Rect {
-    let st = ui.style().clone();
-    ui.painter().rect_bordered(r, 10.0, st.raised.with_alpha(0.5), 1.0, st.border);
-    let (cap, body) = r.split_top(28.0);
-    ui.paint_text(Rect::from_min_max(cap.min + vec2(12.0, 2.0), cap.max), Align::Left, title, FontId::UI_SEMIBOLD, st.small_size, st.text_muted);
-    body.expand(-12.0)
-}
+    let section = Rect::from_xywh(r.min.x, y, r.width(), 24.0);
+    ui.paint_glyph(Glyph::ChevronDown, vec2(section.min.x + 14.0, section.center().y), 11.0, SECONDARY);
+    ui.paint_text(section.translate(vec2(24.0, 0.0)), Align::Left, "LUMEN", FontId::UI_SEMIBOLD, 11.0, SECONDARY);
+    y = section.max.y;
 
-fn effects_pane(ui: &mut Ui, a: &mut Anims) {
-    let i = icons();
-    let (pulse, phase) = if a.live { (ui.keyframes("fx_pulse", &a.pulse), ui.keyframes("fx_phase", &a.phase)) } else { (0.5, 0.0) };
-    let st = ui.style().clone();
-    ui.scroll_area("effects", |ui| {
-        let cols = 3usize;
-        let gap = 12.0;
-        let w = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).max(160.0);
-        let h = 170.0;
-        let area = ui.allocate(vec2(ui.available_width(), 3.0 * h + 2.0 * gap));
-        let cell = |k: usize| {
-            let (col, row) = (k % cols, k / cols);
-            Rect::from_xywh(area.min.x + col as f32 * (w + gap), area.min.y + row as f32 * (h + gap), w, h)
+    // The tree, folded folders hiding what's in them.
+    let bottom = r.max.y - 2.0 * 26.0;
+    let active_file = TABS[s.tab].0;
+    let mut hidden_below: Option<u8> = None;
+    for (n, node) in TREE.iter().enumerate() {
+        if let Some(depth) = hidden_below {
+            if node.depth > depth {
+                continue;
+            }
+            hidden_below = None;
+        }
+        if y + TREE_ROW > bottom {
+            break;
+        }
+        let row = Rect::from_xywh(r.min.x, y, r.width(), TREE_ROW);
+        y += TREE_ROW;
+        let id = ui.make_id(("tree", n));
+        let resp = ui.interact(row, id, Sense::CLICK);
+        let selected = node.lang.is_some() && node.name == active_file;
+        let hover = ui.animate_bool(id, resp.hovered);
+        let fill = if selected { SELECTED } else { HOVER.with_alpha(hover) };
+        ui.painter().rect(row, 0.0, fill);
+        if selected {
+            ui.painter().rect(Rect::from_xywh(row.min.x, row.min.y, 2.0, row.height()), 0.0, SILVER);
+        }
+        // Indent guides.
+        for d in 0..node.depth {
+            let gx = row.min.x + 18.0 + d as f32 * 14.0;
+            ui.painter().rect(Rect::from_xywh(gx, row.min.y, 1.0, row.height()), 0.0, LINE);
+        }
+        let x = row.min.x + 12.0 + node.depth as f32 * 14.0;
+        let mid = row.center().y;
+        let name_color = match node.git {
+            Git::Modified => AMBER,
+            Git::Untracked => GREEN,
+            Git::Clean => SECONDARY,
         };
-
-        // 1. Radial gradient.
-        let r = card(ui, cell(0), "Radial gradient");
-        let stops = Stops::new(&[(0.0, Color::hex(0xffd6a0)), (0.45, ORANGE), (1.0, Color::hex(0x2a1420))]);
-        ui.painter().rect(r, 10.0, Fill::Radial { center: r.center() - vec2(r.width() * 0.2, r.height() * 0.2), radius: r.width() * 0.8, stops });
-
-        // 2. Conic gradient (rotating while live).
-        let r = card(ui, cell(1), "Conic gradient");
-        let d = r.height().min(r.width());
-        let c = Rect::from_center_size(r.center(), vec2(d, d));
-        let stops = Stops::new(&[(0.0, ORANGE), (0.33, PURPLE), (0.66, BLUE), (1.0, ORANGE)]);
-        ui.painter().rect(c, d * 0.5, Fill::Conic { center: c.center(), angle: phase * TAU, stops });
-        ui.painter().rect(c.expand(-d * 0.18), d * 0.32, st.panel);
-
-        // 3. Inner shadow: an inset well with a raised knob.
-        let r = card(ui, cell(2), "Inner shadow");
-        let well = Rect::from_center_size(r.center(), vec2(r.width() * 0.8, 44.0));
-        let p = ui.painter();
-        p.rect(well, 22.0, Color::hex(0x141211));
-        p.inner_shadow(well, 22.0, Color::BLACK.with_alpha(0.8), 10.0, 0.0, vec2(0.0, 3.0));
-        let knob = Rect::from_center_size(vec2(well.min.x + 22.0 + (well.width() - 44.0) * pulse, well.center().y), vec2(34.0, 34.0));
-        p.shadow(knob, 17.0, Color::BLACK.with_alpha(0.5), 8.0, 0.0, vec2(0.0, 2.0));
-        p.rect(knob, 17.0, Fill::linear(knob.min, knob.max, Color::hex(0x4a4440), Color::hex(0x2a2725)));
-
-        // 4. Acrylic: colorful blobs behind a blurred, saturated, noisy pane.
-        let r = card(ui, cell(3), "Acrylic backdrop");
-        let p = ui.painter();
-        p.push_clip(r);
-        for (k, color) in [ORANGE, BLUE, PURPLE, GREEN].into_iter().enumerate() {
-            let t = phase * TAU + k as f32 * 1.7;
-            let c = r.center() + vec2(t.cos() * r.width() * 0.3, (t * 1.3).sin() * r.height() * 0.3);
-            p.rect(Rect::from_center_size(c, vec2(70.0, 70.0)), 35.0, Fill::radial(c, 35.0, color, color.with_alpha(0.0)));
-        }
-        let glass = Rect::from_min_max(vec2(r.center().x - r.width() * 0.32, r.min.y + 10.0), vec2(r.center().x + r.width() * 0.32, r.max.y - 10.0));
-        p.backdrop(BackdropBlur { saturation: 1.6, brightness: 1.08, noise: 0.04, ..BackdropBlur::new(glass, 12.0, 18.0, Color::WHITE.with_alpha(0.06)) });
-        p.rect_bordered(glass, 12.0, Color::TRANSPARENT, 1.0, Color::WHITE.with_alpha(0.12));
-        p.pop_clip();
-        ui.paint_text(glass, Align::Center, "Frosted", FontId::UI_SEMIBOLD, 15.0, st.text);
-
-        // 5. Glow on text and icons (blur-based bloom via an effect layer).
-        let r = card(ui, cell(4), "Glow (text + icon)");
-        let p = ui.painter();
-        p.rect(r, 8.0, Color::hex(0x100e0d));
-        p.push_effect(Effect {
-            glow: Some(Glow { color: None, radius: 6.0 + 10.0 * pulse, intensity: 1.0 + pulse, over: true }),
-            ..Effect::new(r)
-        });
-        ui.paint_icon(vec2(r.center().x - 52.0, r.center().y), 26.0, i.zap, YELLOW);
-        ui.paint_text(Rect::from_min_max(vec2(r.center().x - 32.0, r.min.y), r.max), Align::Left, "NEON", FontId::UI_SEMIBOLD, 26.0, Color::hex(0xff9a7a));
-        ui.painter().pop_effect();
-
-        // 6. Drop shadow of arbitrary content + color adjust (hue rotation).
-        let r = card(ui, cell(5), "Drop shadow + hue rotate");
-        let p = ui.painter();
-        let left = Rect::from_center_size(vec2(r.min.x + r.width() * 0.27, r.center().y), vec2(56.0, 56.0));
-        p.push_effect(Effect { shadow: Some(DropShadow { color: Color::BLACK.with_alpha(0.7), radius: 6.0, offset: vec2(0.0, 6.0) }), ..Effect::new(left.expand(4.0)) });
-        ui.paint_icon(left.center(), 52.0, i.cloud, BLUE);
-        ui.painter().pop_effect();
-        let right = Rect::from_center_size(vec2(r.min.x + r.width() * 0.72, r.center().y), vec2(80.0, 56.0));
-        let p = ui.painter();
-        p.push_effect(Effect { color: ColorAdjust { hue: phase * TAU, saturation: 1.2, ..ColorAdjust::default() }, ..Effect::new(right) });
-        p.rect(right, 10.0, Fill::linear(right.min, right.max, ORANGE, YELLOW));
-        p.pop_effect();
-        ui.paint_icon(right.center(), 26.0, i.palette, Color::WHITE);
-
-        // 7-9. Shimmer skeleton rows across the last row.
-        let r = card(ui, Rect::from_min_max(cell(6).min, cell(8).max), "Shimmer (looping keyframes)");
-        let base = st.raised;
-        let hi = st.raised_hover.lerp(Color::WHITE, 0.08);
-        let sweep = r.min.x - r.width() + phase * 3.0 * r.width();
-        for (k, frac) in [0.9f32, 0.7, 0.8, 0.45].into_iter().enumerate() {
-            let line = Rect::from_xywh(r.min.x + 52.0, r.min.y + 4.0 + k as f32 * 24.0, (r.width() - 52.0) * frac, 14.0);
-            let fill = Fill::Linear { from: vec2(sweep, 0.0), to: vec2(sweep + r.width(), 0.0), stops: Stops::new(&[(0.0, base), (0.5, hi), (1.0, base)]) };
-            ui.painter().rect(line, 7.0, fill);
-        }
-        let avatar = Rect::from_xywh(r.min.x, r.min.y + 4.0, 40.0, 40.0);
-        let fill = Fill::Linear { from: vec2(sweep, 0.0), to: vec2(sweep + r.width(), 0.0), stops: Stops::new(&[(0.0, base), (0.5, hi), (1.0, base)]) };
-        ui.painter().rect(avatar, 20.0, fill);
-    });
-}
-
-// ---------------------------------------------------------------------------
-// Motion
-
-fn motion_pane(ui: &mut Ui, a: &mut Anims) {
-    let st = ui.style().clone();
-    ui.scroll_area("motion", |ui| {
-        ui.heading("Motion");
-        ui.label_muted("Every value is keyed by an id; frames are only drawn while something moves.");
-        ui.horizontal(|ui| {
-            if ui.primary_button("Toggle").clicked {
-                a.moved = !a.moved;
+        match node.lang {
+            None => {
+                let glyph = if s.open[n] { Glyph::ChevronDown } else { Glyph::ChevronRight };
+                ui.paint_glyph(glyph, vec2(x + 6.0, mid), 11.0, MUTED);
+                if resp.clicked {
+                    s.open[n] = !s.open[n];
+                }
+                if !s.open[n] {
+                    hidden_below = Some(node.depth);
+                }
             }
-            ui.label_muted("Springs keep their velocity when retargeted mid-flight: click twice.");
-        });
-        // A spinner turns while "Live" is on (it keeps frames coming, so the app can't idle).
-        if a.live {
-            ui.horizontal(|ui| {
-                ui.spinner(16.0);
-                ui.label_muted("Indexing the workspace…");
-            });
-        }
-
-        // Spring vs. tweens with different easings, all racing to the same target.
-        let rows: [(&str, Motion); 4] = [
-            ("spring (bouncy)", Motion::BOUNCY),
-            ("tween OutBack", Motion::tween(0.6, Easing::OutBack)),
-            ("tween OutBounce", Motion::tween(0.8, Easing::OutBounce)),
-            ("tween OutElastic", Motion::tween(1.0, Easing::OutElastic)),
-        ];
-        for (k, (name, motion)) in rows.into_iter().enumerate() {
-            let r = ui.allocate(vec2(ui.available_width(), 30.0));
-            let label = Rect::from_xywh(r.min.x, r.min.y, 130.0, r.height());
-            ui.paint_text(label, Align::Left, name, FontId::UI, st.small_size, st.text_muted);
-            let track = Rect::from_min_max(vec2(r.min.x + 136.0, r.center().y - 2.0), vec2(r.max.x - 12.0, r.center().y + 2.0));
-            ui.painter().rect(track, 2.0, st.border);
-            let t = ui.animate(("race", k), if a.moved { 1.0f32 } else { 0.0 }, motion);
-            let x = track.min.x + 10.0 + (track.width() - 20.0) * t;
-            let ball = Rect::from_center_size(vec2(x, track.center().y), vec2(20.0, 20.0));
-            let color = [ORANGE, BLUE, PURPLE, GREEN][k];
-            ui.painter().shadow(ball, 10.0, color.with_alpha(0.45), 10.0, 0.0, Vec2::ZERO);
-            ui.painter().rect(ball, 10.0, color);
-        }
-
-        // Presence: items fade and collapse out instead of popping.
-        ui.add_space(6.0);
-        ui.label_strong("Presence");
-        ui.horizontal(|ui| {
-            for (k, name) in ["Alpha", "Beta", "Gamma", "Delta"].iter().enumerate() {
-                ui.chip(&mut a.items[k], name);
+            Some(lang) => {
+                let (tag, color) = lang.tag();
+                ui.paint_text(Rect::from_xywh(x, row.min.y, 22.0, row.height()), Align::Center, tag, FontId::MONO, 8.5, color);
+                if resp.clicked {
+                    if let Some(t) = TABS.iter().position(|t| t.0 == node.name) {
+                        s.tab = t;
+                    }
+                }
             }
-        });
-        for (k, name) in ["Alpha", "Beta", "Gamma", "Delta"].iter().enumerate() {
-            let Some(t) = ui.presence(("item", k), a.items[k], st.motion) else { continue };
-            let r = ui.allocate(vec2(ui.available_width(), 34.0 * t));
-            let row = Rect::from_xywh(r.min.x + 16.0 * (1.0 - t), r.min.y, r.width() - 16.0, 30.0);
-            let p = ui.painter();
-            p.push_opacity(t);
-            p.push_transform(Transform::scale_around(row.center(), 0.97 + 0.03 * t));
-            p.rect_bordered(row, 8.0, st.raised, 1.0, st.border);
-            p.rect(Rect::from_xywh(row.min.x + 10.0, row.center().y - 4.0, 8.0, 8.0), 4.0, [ORANGE, BLUE, PURPLE, GREEN][k]);
-            ui.paint_text(Rect::from_min_max(row.min + vec2(28.0, 0.0), row.max), Align::Left, name, FontId::UI, st.font_size, st.text);
-            let p = ui.painter();
-            p.pop_transform();
-            p.pop_opacity();
         }
-
-        // Keyframes: pulsing dot and a spinner (only while "Live" is on).
-        ui.add_space(6.0);
-        ui.label_strong("Keyframes");
-        let r = ui.allocate(vec2(ui.available_width(), 64.0));
-        let (pulse, phase) = if a.live { (ui.keyframes("m_pulse", &a.pulse), ui.keyframes("m_phase", &a.phase)) } else { (0.0, 0.0) };
-        let dot = Rect::from_center_size(vec2(r.min.x + 30.0, r.center().y), vec2(14.0, 14.0));
-        let p = ui.painter();
-        p.glow(dot, 7.0, GREEN.with_alpha(0.3 + 0.6 * pulse), 6.0 + 12.0 * pulse);
-        p.rect(dot, 7.0, GREEN);
-        let c = vec2(r.min.x + 110.0, r.center().y);
-        for k in 0..10 {
-            let ang = k as f32 / 10.0 * TAU;
-            let lag = (phase - k as f32 / 10.0).rem_euclid(1.0);
-            let pos = c + vec2(ang.cos(), ang.sin()) * 18.0;
-            p.rect(Rect::from_center_size(pos, vec2(5.0, 5.0)), 2.5, ORANGE.with_alpha(0.15 + 0.85 * (1.0 - lag)));
+        let name_x = x + 24.0;
+        let right = row.max.x - 26.0;
+        ui.paint_text_truncated(Rect::from_min_max(vec2(name_x, row.min.y), vec2(right, row.max.y)), Align::Left, node.name, FontId::UI, 13.0, name_color);
+        match (node.lang, node.git.letter()) {
+            (Some(_), Some((letter, color))) => {
+                ui.paint_text(Rect::from_xywh(right, row.min.y, 16.0, row.height()), Align::Center, letter, FontId::UI_SEMIBOLD, 11.0, color);
+            }
+            // A folder holding changes: a dot in the change's color.
+            (None, Some((_, color))) => {
+                ui.painter().rect(Rect::from_center_size(vec2(right + 8.0, mid), vec2(5.0, 5.0)), 2.5, color.with_alpha(0.8));
+            }
+            _ => {}
         }
-        let bar = Rect::from_xywh(r.min.x + 160.0, r.center().y - 4.0, (r.width() - 180.0).max(40.0), 8.0);
-        p.rect(bar, 4.0, st.border);
-        p.rect(Rect::from_xywh(bar.min.x, bar.min.y, bar.width() * phase, bar.height()), 4.0, Fill::linear(bar.min, bar.max, ORANGE, YELLOW));
-    });
-}
-
-// ---------------------------------------------------------------------------
-// Toast
-
-fn toast_overlay(ui: &mut Ui, s: &Showcase) {
-    let now = ui.input().time;
-    let visible = now < s.toast_until;
-    if visible {
-        // Keep frames coming until it's time to hide (the only timer in the app).
-        ui.request_repaint();
     }
-    let Some(t) = ui.presence("toast", visible, Motion::BOUNCY) else { return };
-    let st = ui.style().clone();
-    let screen = ui.screen_rect();
-    let text = s.toast;
-    let w = ui.text_width(text, FontId::UI, st.font_size) + 56.0;
-    let rect = Rect::from_xywh(screen.center().x - w * 0.5, screen.max.y - 70.0 + 20.0 * (1.0 - t), w, 42.0);
-    let bell = icons().bell;
-    ui.overlay("toast", |ui| {
-        let p = ui.painter();
-        p.push_opacity(t.clamp(0.0, 1.0));
-        p.shadow(rect, 12.0, Color::BLACK.with_alpha(0.5), 18.0, 0.0, vec2(0.0, 6.0));
-        p.backdrop(BackdropBlur { saturation: 1.4, noise: 0.03, ..BackdropBlur::new(rect, 12.0, 16.0, st.raised.with_alpha(0.75)) });
-        p.rect_bordered(rect, 12.0, Color::TRANSPARENT, 1.0, st.border_strong);
-        ui.paint_icon(vec2(rect.min.x + 22.0, rect.center().y), 16.0, bell, ORANGE);
-        ui.paint_text(Rect::from_min_max(rect.min + vec2(40.0, 0.0), rect.max), Align::Left, text, FontId::UI, st.font_size, st.text);
-        ui.painter().pop_opacity();
+
+    // Folded sections at the bottom.
+    for (k, name) in ["OUTLINE", "TIMELINE"].into_iter().enumerate() {
+        let row = Rect::from_xywh(r.min.x, bottom + k as f32 * 26.0, r.width(), 26.0);
+        ui.painter().rect(Rect::from_xywh(row.min.x, row.min.y, row.width(), 1.0), 0.0, LINE);
+        hover_fill(ui, row, ("section", k), 0.0);
+        ui.paint_glyph(Glyph::ChevronRight, vec2(row.min.x + 14.0, row.center().y), 11.0, MUTED);
+        ui.paint_text(row.translate(vec2(24.0, 0.0)), Align::Left, name, FontId::UI_SEMIBOLD, 11.0, MUTED);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Editor
+
+fn editor_pane(ui: &mut Ui, s: &mut Showcase, i: &Icons, r: Rect) {
+    ui.painter().rect(r, 0.0, EDITOR);
+
+    // Tabs.
+    let strip = Rect::from_min_size(r.min, vec2(r.width(), TAB_H));
+    ui.painter().rect(strip, 0.0, BG);
+    ui.painter().rect(Rect::from_xywh(strip.min.x, strip.max.y - 1.0, strip.width(), 1.0), 0.0, LINE);
+    let mut x = strip.min.x;
+    for (k, &(name, lang, _)) in TABS.iter().enumerate() {
+        let w = 12.0 + 22.0 + ui.text_width(name, FontId::UI, 12.5) + 8.0 + 16.0 + 10.0;
+        let tab = Rect::from_xywh(x, strip.min.y, w, TAB_H);
+        x += w;
+        let active = k == s.tab;
+        let id = ui.make_id(("tab", k));
+        let resp = ui.interact(tab, id, Sense::CLICK);
+        let hover = ui.animate_bool(id, resp.hovered);
+        if resp.clicked {
+            s.tab = k;
+        }
+        let fill = if active { EDITOR } else { BG.lerp(RAISED, hover) };
+        ui.painter().rect(tab, 0.0, fill);
+        if active {
+            ui.painter().rect(Rect::from_xywh(tab.min.x, tab.min.y, tab.width(), 1.0), 0.0, SILVER.with_alpha(0.7));
+        }
+        ui.painter().rect(Rect::from_xywh(tab.max.x - 1.0, tab.min.y, 1.0, tab.height()), 0.0, LINE);
+        let (tag, color) = lang.tag();
+        ui.paint_text(Rect::from_xywh(tab.min.x + 10.0, tab.min.y, 22.0, TAB_H), Align::Center, tag, FontId::MONO, 8.5, color);
+        let text = if active { TEXT } else { MUTED.lerp(SECONDARY, hover) };
+        ui.paint_text(Rect::from_min_max(vec2(tab.min.x + 34.0, tab.min.y), tab.max), Align::Left, name, FontId::UI, 12.5, text);
+        // The agent's unsaved edit shows as a dot where the close button goes.
+        let end = vec2(tab.max.x - 18.0, tab.center().y);
+        if k == 0 && s.edit == Edit::Pending && !(active && hover > 0.5) {
+            ui.painter().rect(Rect::from_center_size(end, vec2(7.0, 7.0)), 3.5, SECONDARY);
+        } else if active || hover > 0.0 {
+            ui.paint_glyph(Glyph::Close, end, 11.0, MUTED.with_alpha(if active { 1.0 } else { hover }));
+        }
+    }
+    icon_button(ui, Rect::from_center_size(vec2(strip.max.x - 20.0, strip.center().y), vec2(24.0, 24.0)), i.ellipsis, 14.0, "editor_more", MUTED);
+    icon_button(ui, Rect::from_center_size(vec2(strip.max.x - 46.0, strip.center().y), vec2(24.0, 24.0)), i.split, 14.0, "editor_split", MUTED);
+
+    // Breadcrumbs.
+    let crumbs = Rect::from_min_size(vec2(r.min.x, strip.max.y), vec2(r.width(), CRUMBS_H));
+    let (name, lang, folders) = TABS[s.tab];
+    let mut x = crumbs.min.x + 16.0;
+    let mid = crumbs.center().y;
+    for folder in folders {
+        let w = ui.text_width(folder, FontId::UI, 12.0);
+        ui.paint_text(Rect::from_xywh(x, crumbs.min.y, w + 2.0, CRUMBS_H), Align::Left, folder, FontId::UI, 12.0, MUTED);
+        x += w + 6.0;
+        ui.paint_glyph(Glyph::ChevronRight, vec2(x + 4.0, mid), 10.0, FAINT);
+        x += 14.0;
+    }
+    let (tag, color) = lang.tag();
+    ui.paint_text(Rect::from_xywh(x - 4.0, crumbs.min.y, 22.0, CRUMBS_H), Align::Center, tag, FontId::MONO, 8.0, color);
+    x += 20.0;
+    let w = ui.text_width(name, FontId::UI, 12.0);
+    ui.paint_text(Rect::from_xywh(x, crumbs.min.y, w + 2.0, CRUMBS_H), Align::Left, name, FontId::UI, 12.0, SECONDARY);
+    if s.tab == 0 {
+        x += w + 6.0;
+        ui.paint_glyph(Glyph::ChevronRight, vec2(x + 4.0, mid), 10.0, FAINT);
+        x += 14.0;
+        ui.paint_text(Rect::from_xywh(x, crumbs.min.y, 120.0, CRUMBS_H), Align::Left, "watch", FontId::UI, 12.0, SECONDARY);
+    }
+
+    // The code.
+    let code_rect = Rect::from_min_max(vec2(r.min.x, crumbs.max.y), vec2(r.max.x - MINIMAP_W, r.max.y));
+    let code = s.code();
+    let view = ui.child_clipped(code_rect, |ui| CodeView::new(code).id(ui.make_id(("code", s.tab))).font_size(12.5).row_height(CODE_ROW).show_rows(ui));
+    minimap(ui, code, Rect::from_min_max(vec2(code_rect.max.x, code_rect.min.y), vec2(r.max.x, r.max.y)), code_rect.height());
+
+    // The pending edit: Undo and Keep under its second hunk (they scroll with it, and give
+    // way to the review bar), and the review bar.
+    if s.tab == 0 && s.edit == Edit::Pending {
+        let bar = review_bar_rect(code_rect);
+        let hunk_end = view.line_rect(HUNK_END).max.y;
+        let undo_w = 58.0 + ui.text_width("Ctrl+N", FontId::UI, 11.0);
+        let keep_w = 52.0 + ui.text_width("Ctrl+Y", FontId::UI, 11.0);
+        let keep = Rect::from_xywh(code_rect.max.x - 18.0 - keep_w, hunk_end + 2.0, keep_w, 22.0);
+        let undo = Rect::from_xywh(keep.min.x - 6.0 - undo_w, keep.min.y, undo_w, 22.0);
+        if keep.min.y >= view.clip.min.y && keep.max.y + 6.0 <= bar.min.y {
+            if small_button(ui, undo, "Undo", "Ctrl+N", false, "hunk_undo") {
+                s.edit = Edit::Undone;
+            }
+            if small_button(ui, keep, "Keep", "Ctrl+Y", true, "hunk_keep") {
+                s.edit = Edit::Kept;
+            }
+        }
+        review_bar(ui, s, bar);
+    }
+}
+
+/// Where the review bar floats: centered over the bottom of the code.
+fn review_bar_rect(code: Rect) -> Rect {
+    Rect::from_center_size(vec2(code.center().x, code.max.y - 34.0), vec2(332.0, 34.0))
+}
+
+/// The minimap: each line a row of bars as long as its tokens, in their colors, changed lines
+/// marked at the edge, and the part in view shaded (`view_h` tall in the editor).
+fn minimap(ui: &mut Ui, code: &Code, r: Rect, view_h: f32) {
+    const ROW: f32 = 3.0;
+    const CHAR: f32 = 1.15;
+    let top = r.min.y + 6.0;
+    let shown = ((view_h - 6.0) / CODE_ROW).floor() * ROW;
+    ui.painter().rect(Rect::from_xywh(r.min.x, top - 2.0, r.width(), shown + 4.0), 0.0, Color::WHITE.with_alpha(0.035));
+    for (n, (pieces, mark)) in code.lines.iter().enumerate() {
+        let y = top + n as f32 * ROW;
+        if y + ROW > r.max.y {
+            break;
+        }
+        match mark {
+            Added => ui.painter().rect(Rect::from_xywh(r.min.x + 2.0, y, 2.0, ROW), 0.0, GREEN.with_alpha(0.8)),
+            Deleted => ui.painter().rect(Rect::from_xywh(r.min.x + 2.0, y, 2.0, ROW), 0.0, RED.with_alpha(0.8)),
+            _ => {}
+        }
+        let mut x = r.min.x + 8.0;
+        for &(text, color) in pieces {
+            let w = text.chars().count() as f32 * CHAR;
+            if !text.trim().is_empty() && x < r.max.x - 4.0 {
+                ui.painter().rect(Rect::from_xywh(x, y + 0.5, w.min(r.max.x - 4.0 - x), 2.0), 0.0, color.with_alpha(0.5));
+            }
+            x += w;
+        }
+    }
+}
+
+/// The floating bar over the bottom of the editor while an edit waits: which change, and
+/// Undo or Keep for the whole file.
+fn review_bar(ui: &mut Ui, s: &mut Showcase, bar: Rect) {
+    let p = ui.painter();
+    p.shadow(bar, 9.0, Color::BLACK.with_alpha(0.45), 22.0, 0.0, vec2(0.0, 8.0));
+    p.backdrop_blur(bar, 9.0, 14.0, RAISED.with_alpha(0.82));
+    p.rect_bordered(bar, 9.0, Color::TRANSPARENT, 1.0, LINE_STRONG);
+    let mid = bar.center().y;
+    for (k, glyph) in [Glyph::ChevronUp, Glyph::ChevronDown].into_iter().enumerate() {
+        let cell = Rect::from_center_size(vec2(bar.min.x + 18.0 + k as f32 * 22.0, mid), vec2(20.0, 20.0));
+        let hover = hover_fill(ui, cell, ("review_step", k), 5.0);
+        ui.paint_glyph(glyph, cell.center(), 11.0, MUTED.lerp(TEXT, hover));
+    }
+    ui.paint_text(Rect::from_xywh(bar.min.x + 58.0, bar.min.y, 60.0, bar.height()), Align::Left, "2 of 2", FontId::UI, 12.0, SECONDARY);
+    ui.painter().rect(Rect::from_xywh(bar.min.x + 112.0, mid - 9.0, 1.0, 18.0), 0.0, LINE_STRONG);
+    let keep = Rect::from_xywh(bar.max.x - 6.0 - 84.0, mid - 12.0, 84.0, 24.0);
+    let undo = Rect::from_xywh(keep.min.x - 6.0 - 96.0, keep.min.y, 96.0, 24.0);
+    if small_button(ui, undo, "Undo file", "", false, "file_undo") {
+        s.edit = Edit::Undone;
+    }
+    if small_button(ui, keep, "Keep file", "", true, "file_keep") {
+        s.edit = Edit::Kept;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Terminal
+
+fn terminal_pane(ui: &mut Ui, s: &mut Showcase, i: &Icons, r: Rect) {
+    ui.painter().rect(r, 0.0, EDITOR);
+    ui.painter().rect(Rect::from_xywh(r.min.x, r.min.y, r.width(), 1.0), 0.0, LINE);
+    let tabs = Rect::from_xywh(r.min.x, r.min.y + 1.0, r.width(), 32.0);
+    let mid = tabs.center().y;
+
+    // On the right: the shell, new, kill, more. The tabs take what's left.
+    let mut right = tabs.max.x - 18.0;
+    for (k, icon) in [i.ellipsis, i.trash, i.plus].into_iter().enumerate() {
+        icon_button(ui, Rect::from_center_size(vec2(right, mid), vec2(22.0, 22.0)), icon, 13.0, ("panel_icon", k), MUTED);
+        right -= 26.0;
+    }
+    let shell = "pwsh";
+    let w = ui.text_width(shell, FontId::UI, 11.5);
+    ui.paint_icon(vec2(right - w - 4.0, mid), 13.0, i.terminal, MUTED);
+    ui.paint_text(Rect::from_xywh(right - w + 6.0, tabs.min.y, w + 2.0, tabs.height()), Align::Left, shell, FontId::UI, 11.5, MUTED);
+    let tabs_end = right - w - 11.0 - 16.0;
+
+    let mut x = tabs.min.x + 16.0;
+    for (k, name) in ["PROBLEMS", "OUTPUT", "DEBUG CONSOLE", "TERMINAL", "PORTS"].into_iter().enumerate() {
+        let w = ui.text_width(name, s.medium, 11.0);
+        if x + w > tabs_end {
+            break;
+        }
+        let cell = Rect::from_xywh(x, tabs.min.y, w, tabs.height());
+        let active = k == 3;
+        let hover = hover_fill(ui, cell.expand(2.0), ("panel_tab", k), 0.0);
+        ui.paint_text(cell, Align::Left, name, s.medium, 11.0, if active { TEXT } else { MUTED.lerp(SECONDARY, hover) });
+        if active {
+            ui.painter().rect(Rect::from_xywh(cell.min.x, cell.max.y - 2.0, w, 1.0), 0.0, SILVER);
+        }
+        x += w + 22.0;
+    }
+
+    let out = Rect::from_min_max(vec2(r.min.x + 2.0, tabs.max.y), r.max);
+    ui.child_clipped(out, |ui| {
+        CodeView::new(s.terminal.as_slice()).id(ui.make_id("terminal")).line_numbers(false).font_size(12.0).row_height(18.0).show(ui);
     });
+}
+
+// ---------------------------------------------------------------------------
+// Agent pane
+
+fn agent_pane(ui: &mut Ui, s: &mut Showcase, i: &Icons, r: Rect) {
+    ui.painter().rect(Rect::from_xywh(r.min.x, r.min.y, 1.0, r.height()), 0.0, LINE);
+    let r = Rect::from_min_max(vec2(r.min.x + 1.0, r.min.y), r.max);
+
+    // Header: the chat's title, new chat, history, more.
+    let head = Rect::from_min_size(r.min, vec2(r.width(), TAB_H));
+    ui.painter().rect(Rect::from_xywh(head.min.x, head.max.y - 1.0, head.width(), 1.0), 0.0, LINE);
+    let mid = head.center().y;
+    let mut right = head.max.x - 18.0;
+    for (k, icon) in [i.ellipsis, i.history, i.plus].into_iter().enumerate() {
+        icon_button(ui, Rect::from_center_size(vec2(right, mid), vec2(24.0, 24.0)), icon, 14.0, ("agent_icon", k), MUTED);
+        right -= 28.0;
+    }
+    let title = Rect::from_min_max(vec2(head.min.x + PAD, head.min.y), vec2(right - 16.0, head.max.y));
+    ui.paint_text_truncated(title, Align::Left, "Fix flaky reconnect in the event stream", s.medium, 12.5, TEXT);
+
+    // The composer at the bottom, the review strip on top of it, the conversation above.
+    let composer = Rect::from_min_max(vec2(r.min.x + 12.0, r.max.y - 12.0 - 100.0), vec2(r.max.x - 12.0, r.max.y - 12.0));
+    let pending = s.edit == Edit::Pending;
+    let convo_bottom = if pending { composer.min.y - 34.0 } else { composer.min.y - 8.0 };
+    let convo = Rect::from_min_max(vec2(r.min.x, head.max.y), vec2(r.max.x, convo_bottom));
+    ui.child_clipped(convo, |ui| {
+        ui.scroll_area("conversation", |ui| conversation(ui, s, i));
+    });
+    if pending {
+        review_strip(ui, s, Rect::from_min_max(vec2(composer.min.x + 10.0, composer.min.y - 30.0), vec2(composer.max.x - 10.0, composer.min.y + 1.0)));
+    }
+    composer_box(ui, s, i, composer);
+}
+
+fn conversation(ui: &mut Ui, s: &mut Showcase, i: &Icons) {
+    ui.add_space(14.0);
+    user_message(ui, s, ASK);
+    ui.add_space(14.0);
+    meta_row(ui, s, "Thought for 4s");
+    ui.add_space(8.0);
+    paragraph(ui, FINDING);
+    ui.add_space(10.0);
+    tool_row(ui, s, i.read, "Read", "stream.ts", "L1–42", MUTED);
+    tool_row(ui, s, i.search, "Grepped", "reconnect", "6 results", MUTED);
+    ui.add_space(10.0);
+    paragraph(ui, PLAN);
+    ui.add_space(10.0);
+    edit_card(ui, s);
+    ui.add_space(10.0);
+    tool_row(ui, s, i.terminal, "Ran", "pnpm test net", "19 passed", GREEN);
+    for (k, text) in s.sent.iter().enumerate() {
+        ui.add_space(14.0);
+        ui.push_id(k, |ui| user_message_plain(ui, text));
+    }
+    ui.add_space(16.0);
+}
+
+/// The user's message: a framed box with the file it's about.
+fn user_message(ui: &mut Ui, s: &Showcase, text: &str) {
+    let w = ui.available_width();
+    let text_w = w - 2.0 * PAD - 24.0;
+    let text_h = ui.text_wrapped_height(text, FontId::UI, BODY, BODY_LINE, text_w);
+    let r = ui.allocate(vec2(w, 12.0 + 22.0 + 6.0 + text_h + 12.0));
+    let card = Rect::from_min_max(vec2(r.min.x + PAD, r.min.y), vec2(r.max.x - PAD, r.max.y));
+    ui.painter().rect_bordered(card, 8.0, RAISED, 1.0, LINE_STRONG);
+    // The attached file, as a chip.
+    let (tag, color) = Lang::Ts.tag();
+    let chip_w = 22.0 + ui.text_width("stream.ts", FontId::UI, 11.5) + 10.0;
+    let chip = Rect::from_xywh(card.min.x + 12.0, card.min.y + 12.0, chip_w, 22.0);
+    ui.painter().rect_bordered(chip, 5.0, HOVER, 1.0, LINE_STRONG);
+    ui.paint_text(Rect::from_xywh(chip.min.x + 3.0, chip.min.y, 20.0, chip.height()), Align::Center, tag, FontId::MONO, 8.0, color);
+    ui.paint_text(Rect::from_min_max(vec2(chip.min.x + 22.0, chip.min.y), chip.max), Align::Left, "stream.ts", s.medium, 11.5, SECONDARY);
+    let body = Rect::from_xywh(card.min.x + 12.0, chip.max.y + 6.0, text_w, text_h);
+    ui.child(body, |ui| ui.text_wrapped(text, FontId::UI, BODY, BODY_LINE, TEXT));
+}
+
+/// A message sent from the composer: the same box, without attachments.
+fn user_message_plain(ui: &mut Ui, text: &str) {
+    let w = ui.available_width();
+    let text_w = w - 2.0 * PAD - 24.0;
+    let text_h = ui.text_wrapped_height(text, FontId::UI, BODY, BODY_LINE, text_w);
+    let r = ui.allocate(vec2(w, text_h + 20.0));
+    let card = Rect::from_min_max(vec2(r.min.x + PAD, r.min.y), vec2(r.max.x - PAD, r.max.y));
+    ui.painter().rect_bordered(card, 8.0, RAISED, 1.0, LINE_STRONG);
+    ui.child(Rect::from_xywh(card.min.x + 12.0, card.min.y + 10.0, text_w, text_h), |ui| ui.text_wrapped(text, FontId::UI, BODY, BODY_LINE, TEXT));
+}
+
+/// "Thought for 4s ›": folded reasoning.
+fn meta_row(ui: &mut Ui, s: &Showcase, text: &str) {
+    let r = ui.allocate(vec2(ui.available_width(), 20.0));
+    let x = r.min.x + PAD;
+    let w = ui.text_width(text, s.medium, 12.5);
+    let id = ui.make_id(("meta", text));
+    let resp = ui.interact(Rect::from_xywh(x, r.min.y, w + 20.0, r.height()), id, Sense::CLICK);
+    let hover = ui.animate_bool(id, resp.hovered);
+    let color = MUTED.lerp(SECONDARY, hover);
+    ui.paint_text(Rect::from_xywh(x, r.min.y, w + 2.0, r.height()), Align::Left, text, s.medium, 12.5, color);
+    ui.paint_glyph(Glyph::ChevronRight, vec2(x + w + 10.0, r.center().y), 10.0, color);
+}
+
+/// One tool call: icon, verb, what it worked on, and how it went.
+fn tool_row(ui: &mut Ui, s: &Showcase, icon: IconId, verb: &str, target: &str, note: &str, note_color: Color) {
+    let r = ui.allocate(vec2(ui.available_width(), 26.0));
+    let inner = Rect::from_min_max(vec2(r.min.x + PAD - 6.0, r.min.y + 1.0), vec2(r.max.x - PAD + 6.0, r.max.y - 1.0));
+    let hover = hover_fill(ui, inner, ("tool", verb, target), 6.0);
+    let mid = r.center().y;
+    let mut x = r.min.x + PAD;
+    ui.paint_icon(vec2(x + 6.0, mid), 13.0, icon, MUTED.lerp(SECONDARY, hover));
+    x += 20.0;
+    let w = ui.text_width(verb, FontId::UI, 12.5);
+    ui.paint_text(Rect::from_xywh(x, r.min.y, w + 2.0, r.height()), Align::Left, verb, FontId::UI, 12.5, MUTED);
+    x += w + 6.0;
+    let w = ui.text_width(target, s.medium, 12.5);
+    ui.paint_text(Rect::from_xywh(x, r.min.y, w + 2.0, r.height()), Align::Left, target, s.medium, 12.5, SECONDARY);
+    let note_rect = Rect::from_min_max(vec2(x + w + 8.0, r.min.y), vec2(r.max.x - PAD, r.max.y));
+    ui.paint_text(note_rect, Align::Right, note, FontId::UI, 12.0, note_color);
+}
+
+/// The edit in the conversation: the file, its line counts, and the changed lines.
+fn edit_card(ui: &mut Ui, s: &Showcase) {
+    let rows = s.card.line_count() as f32;
+    // The rows and the view's padding, inside the card's border.
+    let body_h = rows * 18.0 + 12.0 + 1.0;
+    let r = ui.allocate(vec2(ui.available_width(), 34.0 + body_h));
+    let card = Rect::from_min_max(vec2(r.min.x + PAD, r.min.y), vec2(r.max.x - PAD, r.max.y));
+    ui.painter().rect_bordered(card, 8.0, EDITOR, 1.0, LINE_STRONG);
+    let head = Rect::from_min_size(card.min, vec2(card.width(), 34.0));
+    ui.painter().rect(Rect::from_xywh(head.min.x + 1.0, head.max.y - 1.0, head.width() - 2.0, 1.0), 0.0, LINE);
+    let (tag, color) = Lang::Ts.tag();
+    ui.paint_text(Rect::from_xywh(head.min.x + 8.0, head.min.y, 22.0, head.height()), Align::Center, tag, FontId::MONO, 8.5, color);
+    let mut x = head.min.x + 34.0;
+    let w = ui.text_width("stream.ts", s.medium, 12.5);
+    ui.paint_text(Rect::from_xywh(x, head.min.y, w + 2.0, head.height()), Align::Left, "stream.ts", s.medium, 12.5, TEXT);
+    x += w + 8.0;
+    for (count, color) in [("+7", GREEN), ("−1", RED)] {
+        let w = ui.text_width(count, FontId::MONO, 11.5);
+        ui.paint_text(Rect::from_xywh(x, head.min.y, w + 2.0, head.height()), Align::Left, count, FontId::MONO, 11.5, color);
+        x += w + 6.0;
+    }
+    let (state, state_color) = match s.edit {
+        Edit::Pending => ("Review", MUTED),
+        Edit::Kept => ("Kept", GREEN),
+        Edit::Undone => ("Undone", MUTED),
+    };
+    ui.paint_text(Rect::from_min_max(head.min, vec2(head.max.x - 12.0, head.max.y)), Align::Right, state, FontId::UI, 12.0, state_color);
+    let body = Rect::from_min_max(vec2(card.min.x + 1.0, head.max.y), vec2(card.max.x - 1.0, card.max.y - 1.0));
+    ui.child_clipped(body, |ui| {
+        CodeView::new(&s.card).id(ui.make_id("edit_card")).line_numbers(false).font_size(11.5).row_height(18.0).show(ui);
+    });
+}
+
+/// Over the composer while the edit waits: what changed, Undo all and Keep all.
+fn review_strip(ui: &mut Ui, s: &mut Showcase, r: Rect) {
+    ui.painter().rect_bordered(r, Corners([8.0, 8.0, 0.0, 0.0]), RAISED, 1.0, LINE_STRONG);
+    let mid = r.center().y - 0.5;
+    let mut x = r.min.x + 12.0;
+    let label = "1 file";
+    let w = ui.text_width(label, s.medium, 12.0);
+    ui.paint_text(Rect::from_xywh(x, mid - 10.0, w + 2.0, 20.0), Align::Left, label, s.medium, 12.0, SECONDARY);
+    x += w + 8.0;
+    for (count, color) in [("+7", GREEN), ("−1", RED)] {
+        let w = ui.text_width(count, FontId::MONO, 11.5);
+        ui.paint_text(Rect::from_xywh(x, mid - 10.0, w + 2.0, 20.0), Align::Left, count, FontId::MONO, 11.5, color);
+        x += w + 6.0;
+    }
+    let keep = Rect::from_xywh(r.max.x - 6.0 - 70.0, mid - 11.0, 70.0, 22.0);
+    let undo = Rect::from_xywh(keep.min.x - 4.0 - 70.0, keep.min.y, 70.0, 22.0);
+    if small_button(ui, undo, "Undo all", "", false, "all_undo") {
+        s.edit = Edit::Undone;
+    }
+    if small_button(ui, keep, "Keep all", "", true, "all_keep") {
+        s.edit = Edit::Kept;
+    }
+}
+
+fn composer_box(ui: &mut Ui, s: &mut Showcase, i: &Icons, r: Rect) {
+    ui.painter().shadow(r, 10.0, Color::BLACK.with_alpha(0.35), 18.0, 0.0, vec2(0.0, 6.0));
+    ui.painter().rect_bordered(r, 10.0, RAISED, 1.0, LINE_STRONG);
+    let field = Rect::from_min_max(r.min + vec2(12.0, 10.0), vec2(r.max.x - 12.0, r.max.y - 42.0));
+    let sent = ui.child_clipped(field, |ui| {
+        TextArea::new(&mut s.prompt).hint("Plan, search, build anything").frameless().min_lines(2).max_lines(3).submit_on_enter(true).show(ui).submitted
+    });
+    if sent && !s.prompt.trim().is_empty() {
+        s.sent.push(std::mem::take(&mut s.prompt).trim().to_string());
+    }
+
+    // Mode and model on the left, attach and send on the right.
+    let row = Rect::from_min_max(vec2(r.min.x + 8.0, r.max.y - 38.0), vec2(r.max.x - 8.0, r.max.y - 8.0));
+    let mid = row.center().y;
+    let mut x = row.min.x;
+    x += pill(ui, s, x, mid, Some("∞"), "Agent", true) + 4.0;
+    pill(ui, s, x, mid, None, "opus-5.5", false);
+    let send = Rect::from_center_size(vec2(row.max.x - 12.0, mid), vec2(24.0, 24.0));
+    let ready = !s.prompt.trim().is_empty();
+    let id = ui.make_id("send");
+    let resp = ui.interact(send, id, Sense::CLICK);
+    let hover = ui.animate_bool(id, resp.hovered);
+    let fill = if ready { SILVER } else { HOVER.lerp(LINE_STRONG, hover) };
+    ui.painter().rect(send, 12.0, fill);
+    ui.paint_icon(send.center(), 13.0, i.send, if ready { BG } else { MUTED });
+    if resp.clicked && ready {
+        s.sent.push(std::mem::take(&mut s.prompt).trim().to_string());
+    }
+    icon_button(ui, Rect::from_center_size(vec2(send.min.x - 18.0, mid), vec2(24.0, 24.0)), i.image, 14.0, "attach", MUTED);
+}
+
+/// A picker in the composer: an optional lead glyph, the value and a chevron. Returns its width.
+fn pill(ui: &mut Ui, s: &Showcase, x: f32, mid: f32, lead: Option<&str>, text: &str, filled: bool) -> f32 {
+    let lead_w = lead.map_or(0.0, |l| ui.text_width(l, FontId::UI, 13.0) + 5.0);
+    let text_w = ui.text_width(text, s.medium, 12.0);
+    let w = 8.0 + lead_w + text_w + 6.0 + 10.0 + 8.0;
+    let r = Rect::from_xywh(x, mid - 12.0, w, 24.0);
+    let id = ui.make_id(("pill", text));
+    let resp = ui.interact(r, id, Sense::CLICK);
+    let hover = ui.animate_bool(id, resp.hovered);
+    let base = if filled { HOVER } else { RAISED };
+    ui.painter().rect(r, 12.0, base.lerp(SELECTED, hover));
+    let mut tx = r.min.x + 8.0;
+    if let Some(l) = lead {
+        ui.paint_text(Rect::from_xywh(tx, r.min.y, lead_w, r.height()), Align::Left, l, FontId::UI, 13.0, SECONDARY);
+        tx += lead_w;
+    }
+    ui.paint_text(Rect::from_xywh(tx, r.min.y, text_w + 2.0, r.height()), Align::Left, text, s.medium, 12.0, SECONDARY);
+    ui.paint_glyph(Glyph::ChevronDown, vec2(tx + text_w + 11.0, mid), 9.0, MUTED);
+    w
+}
+
+/// A paragraph of runs (plain, semibold, inline code) wrapped to the pane.
+fn paragraph(ui: &mut Ui, runs: &[Run]) {
+    let w = ui.available_width();
+    let text_w = w - 2.0 * PAD;
+    let h = flow(ui, runs, Vec2::ZERO, text_w, false);
+    let r = ui.allocate(vec2(w, h));
+    flow(ui, runs, vec2(r.min.x + PAD, r.min.y), text_w, true);
+}
+
+/// Lays `runs` out in lines `width` wide from `origin`, painting them when `paint`; returns
+/// the height. Words wrap; inline code stays whole, on a chip.
+fn flow(ui: &mut Ui, runs: &[Run], origin: Vec2, width: f32, paint: bool) -> f32 {
+    let space = ui.text_width(" ", FontId::UI, BODY);
+    let (mut x, mut y) = (0.0f32, 0.0f32);
+    let mut spaced = false;
+    for &run in runs {
+        let (text, font, code) = match run {
+            Run::Text(t) => (t, FontId::UI, false),
+            Run::Strong(t) => (t, FontId::UI_SEMIBOLD, false),
+            Run::Code(t) => (t, FontId::MONO, true),
+        };
+        let (mut whole, mut split) = (std::iter::once(text), text.split(' '));
+        let words: &mut dyn Iterator<Item = &str> = if code { &mut whole } else { &mut split };
+        for (k, word) in words.enumerate() {
+            if k > 0 {
+                spaced = true;
+            }
+            if word.is_empty() {
+                continue;
+            }
+            let w = if code { ui.text_width(word, FontId::MONO, 12.0) + 10.0 } else { ui.text_width(word, font, BODY) };
+            let mut lead = if spaced && x > 0.0 { space } else { 0.0 };
+            if x > 0.0 && x + lead + w > width {
+                x = 0.0;
+                y += BODY_LINE;
+                lead = 0.0;
+            }
+            if paint {
+                let at = Rect::from_xywh(origin.x + x + lead, origin.y + y, w + 1.0, BODY_LINE);
+                if code {
+                    let chip = Rect::from_center_size(at.center() - vec2(0.5, 0.0), vec2(w, 18.0));
+                    ui.painter().rect_bordered(chip, 4.0, HOVER, 1.0, LINE_STRONG);
+                    ui.paint_text(chip, Align::Center, word, FontId::MONO, 12.0, TEXT);
+                } else {
+                    ui.paint_text(at, Align::Left, word, font, BODY, TEXT);
+                }
+            }
+            x += lead + w;
+            spaced = false;
+        }
+    }
+    y + BODY_LINE
+}
+
+// ---------------------------------------------------------------------------
+// Status bar
+
+fn status_bar(ui: &mut Ui, s: &Showcase, i: &Icons, r: Rect) {
+    ui.painter().rect(Rect::from_xywh(r.min.x, r.min.y, r.width(), 1.0), 0.0, LINE);
+    let mid = r.center().y + 0.5;
+    let mut x = r.min.x + 12.0;
+    let item = |ui: &mut Ui, icon: Option<IconId>, text: &str, x: &mut f32| {
+        let tw = ui.text_width(text, FontId::UI, 11.5);
+        let w = tw + if icon.is_some() { 18.0 } else { 0.0 } + 12.0;
+        let cell = Rect::from_xywh(*x, r.min.y + 1.0, w, r.height() - 1.0);
+        let hover = hover_fill(ui, cell, ("status", text), 0.0);
+        let color = MUTED.lerp(TEXT, hover);
+        let mut tx = cell.min.x + 6.0;
+        if let Some(icon) = icon {
+            ui.paint_icon(vec2(tx + 6.0, mid), 12.0, icon, color);
+            tx += 18.0;
+        }
+        ui.paint_text(Rect::from_xywh(tx, cell.min.y, tw + 2.0, cell.height()), Align::Left, text, FontId::UI, 11.5, color);
+        *x += w;
+    };
+    let branch = if s.edit == Edit::Pending { "fix/stream-reconnect*" } else { "fix/stream-reconnect" };
+    item(ui, Some(i.git), branch, &mut x);
+    item(ui, Some(i.sync), "", &mut x);
+    item(ui, Some(i.errors), "0", &mut x);
+    item(ui, Some(i.warnings), "0", &mut x);
+
+    // Right side, from the right edge.
+    let right_items = ["TypeScript", "LF", "UTF-8", "Spaces: 2", "Ln 9, Col 41"];
+    let mut x = r.max.x - 12.0 - 24.0;
+    icon_button(ui, Rect::from_center_size(vec2(r.max.x - 22.0, mid), vec2(22.0, 20.0)), i.bell, 12.0, "bell", MUTED);
+    for text in right_items {
+        let w = ui.text_width(text, FontId::UI, 11.5) + 12.0;
+        x -= w;
+        let mut at = x;
+        item(ui, None, text, &mut at);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared bits
+
+/// Registers `r` for hover and fills it as the pointer comes; returns the hover amount.
+fn hover_fill(ui: &mut Ui, r: Rect, id: impl Hash, radius: f32) -> f32 {
+    let id = ui.make_id(id);
+    let resp = ui.interact(r, id, Sense::CLICK);
+    let hover = ui.animate_bool(id, resp.hovered);
+    if hover > 0.0 {
+        ui.painter().rect(r, radius, HOVER.with_alpha(hover));
+    }
+    hover
+}
+
+/// An icon that fills on hover.
+fn icon_button(ui: &mut Ui, r: Rect, icon: IconId, size: f32, id: impl Hash, color: Color) -> Response {
+    let id = ui.make_id(id);
+    let resp = ui.interact(r, id, Sense::CLICK);
+    let hover = ui.animate_bool(id, resp.hovered);
+    if hover > 0.0 {
+        ui.painter().rect(r, 6.0, HOVER.with_alpha(hover));
+    }
+    ui.paint_icon(r.center(), size, icon, color.lerp(TEXT, hover * 0.6));
+    resp
+}
+
+/// A compact button with an optional shortcut: silver when it's the one to press.
+fn small_button(ui: &mut Ui, r: Rect, label: &str, keys: &str, primary: bool, id: impl Hash) -> bool {
+    let id = ui.make_id(id);
+    let resp = ui.interact(r, id, Sense::CLICK);
+    let hover = ui.animate_bool(id, resp.hovered);
+    let (fill, text, hint) = if primary {
+        (SILVER.lerp(Color::hex(0xdfe3e8), hover), BG, Color::hex(0x55595f))
+    } else {
+        (HOVER.lerp(SELECTED, hover), TEXT, MUTED)
+    };
+    ui.painter().rect(r, 6.0, fill);
+    let lw = ui.text_width(label, FontId::UI_SEMIBOLD, 11.5);
+    let kw = if keys.is_empty() { 0.0 } else { ui.text_width(keys, FontId::UI, 11.0) + 6.0 };
+    let x = r.center().x - (lw + kw) * 0.5;
+    ui.paint_text(Rect::from_xywh(x, r.min.y, lw + 1.0, r.height()), Align::Left, label, FontId::UI_SEMIBOLD, 11.5, text);
+    if !keys.is_empty() {
+        ui.paint_text(Rect::from_xywh(x + lw + 6.0, r.min.y, kw, r.height()), Align::Left, keys, FontId::UI, 11.0, hint);
+    }
+    resp.clicked
+}
+
+/// The frameless window's edges and corners resize it.
+fn resize_edges(ui: &mut Ui, screen: Rect) {
+    const EDGE: f32 = 5.0;
+    const CORNER: f32 = 10.0;
+    let (min, max) = (screen.min, screen.max);
+    let (w, h) = (screen.width(), screen.height());
+    let edges = [
+        (Rect::from_xywh(min.x + CORNER, min.y, w - 2.0 * CORNER, EDGE), ResizeEdge::North, CursorIcon::ResizeVertical),
+        (Rect::from_xywh(min.x + CORNER, max.y - EDGE, w - 2.0 * CORNER, EDGE), ResizeEdge::South, CursorIcon::ResizeVertical),
+        (Rect::from_xywh(min.x, min.y + CORNER, EDGE, h - 2.0 * CORNER), ResizeEdge::West, CursorIcon::ResizeHorizontal),
+        (Rect::from_xywh(max.x - EDGE, min.y + CORNER, EDGE, h - 2.0 * CORNER), ResizeEdge::East, CursorIcon::ResizeHorizontal),
+        (Rect::from_xywh(min.x, min.y, CORNER, CORNER), ResizeEdge::NorthWest, CursorIcon::ResizeNwSe),
+        (Rect::from_xywh(max.x - CORNER, max.y - CORNER, CORNER, CORNER), ResizeEdge::SouthEast, CursorIcon::ResizeNwSe),
+        (Rect::from_xywh(max.x - CORNER, min.y, CORNER, CORNER), ResizeEdge::NorthEast, CursorIcon::ResizeNeSw),
+        (Rect::from_xywh(min.x, max.y - CORNER, CORNER, CORNER), ResizeEdge::SouthWest, CursorIcon::ResizeNeSw),
+    ];
+    for (k, (rect, edge, cursor)) in edges.into_iter().enumerate() {
+        let resp = ui.interact(rect, ui.make_id(("resize", k)), Sense::DRAG);
+        if resp.hovered {
+            ui.set_cursor(cursor);
+        }
+        if resp.drag_started {
+            ui.window_command(WindowCommand::StartResize(edge));
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     if let Some(flag) = args.next() {
         if flag != "--snapshot" {
-            return Err(format!("unknown argument {flag}; expected --snapshot <file.png> [width height [tab]]").into());
+            return Err(format!("unknown argument {flag}; expected --snapshot <file.png> [width height]").into());
         }
         let path = args.next().ok_or("--snapshot needs a file path")?;
         let size = match (args.next(), args.next()) {
             (Some(w), Some(h)) => (w.parse()?, h.parse()?),
             _ => WINDOW_SIZE,
         };
-        let mut app = Showcase::new(size);
-        // A tab named: in front, with the About window closed so it doesn't cover the pane.
-        if let Some(tab) = args.next() {
-            if !app.dock.focus_tab(|t| t.title().eq_ignore_ascii_case(&tab)) {
-                return Err(format!("no tab {tab:?}").into());
-            }
-            app.show_about = false;
-        }
-        // "Live" animations loop forever: render the frame 2 s in, when windows have settled.
-        headless::snapshot_at(&mut app, size, 2.0, BG, Some(2.0), &path)?;
+        headless::snapshot(&mut Showcase::new(), size, 2.0, BG, &path)?;
         println!("wrote {path}");
         return Ok(());
     }
-    run(AppConfig { title: "plume showcase".into(), size: WINDOW_SIZE, clear_color: BG, ..AppConfig::default() }, Showcase::new(WINDOW_SIZE))
+    run(
+        AppConfig { title: "lumen — plume".into(), size: WINDOW_SIZE, clear_color: BG, decorations: false, ..AppConfig::default() },
+        Showcase::new(),
+    )
 }

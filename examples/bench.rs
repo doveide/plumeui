@@ -4,9 +4,9 @@
 //! - `ide`: a dense IDE-like frame (thousands of rects, text runs and icons, wires, shadows,
 //!   gradients, a long culled list, an acrylic panel and a few effect layers), 1920x1080 at
 //!   scale 1.5, scrolling every frame: nearly the whole frame changes each time.
-//! - `app`: a showcase-like UI built with `plumeui::ui` (top bar with a pulsing logo glow, a dock
+//! - `app`: an app UI built with `plumeui::ui` (top bar with a pulsing logo glow, a dock
 //!   area with tabs and widgets, two floating frosted-glass windows), 1600x1000 at scale 2
-//!   (3200x2000 px). Only the logo glow animates, like the idle showcase.
+//!   (3200x2000 px). Only the logo glow animates.
 //! - `fill`: 8 overlapping full-screen opaque rects at 3200x2000, an overdraw test (occlusion
 //!   culling should paint only the top one).
 //!
@@ -423,7 +423,7 @@ fn build_ide(d: &mut DrawList, s: &mut Scene, frame: usize) {
 }
 
 // ---------------------------------------------------------------------------
-// The `app` scene: a showcase-like UI built with `plumeui::ui`.
+// The `app` scene: an app UI built with `plumeui::ui`.
 
 #[derive(Clone, Copy, Hash, PartialEq)]
 enum Tab {

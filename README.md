@@ -14,11 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/showcase.png" alt="The showcase example: widgets, a floating dock window and a floating window" width="100%">
-</p>
-<p align="center">
-  <img src="docs/showcase-effects.png" alt="Effects: gradients, inner shadow, acrylic backdrop blur, glow, drop shadow and hue rotation" width="49%">
-  <img src="docs/dove.png" alt="dove's main window built with Plume, in the Graphite theme" width="49%">
+  <img src="docs/showcase.png" alt="The showcase example: a Cursor-style code editor built with Plume, with the explorer, an agent's edit shown inline, the terminal and the agent pane" width="100%">
 </p>
 
 ```rust
@@ -82,40 +78,54 @@ NVIDIA RTX A3000 Laptop GPU, 32 GB RAM, Windows 11, DX12, Rust 1.99, release bui
 number is a median over 300 frames after warm-up, on the integrated GPU unless noted. The
 commands to reproduce them are under each table.
 
-### Plume and Rune
+### Plume, egui and Rune
 
+[egui](https://github.com/emilk/egui) is the most used Rust GUI library;
 [Rune](https://github.com/anomalyco/rune) is a GPU-rendered Rust UI framework from Anomaly.
-Both toolkits drew the same frame: a docked layout with 40 tabs, a list of 1,500 rows (a
-label, a button, a switch, a chip and a muted label each), a floating panel of 24 rows, and
-the pointer sweeping across it so the hovered widget changes every frame.
+All three drew the same frame: a docked layout with 40 tabs, a list of 1,500 rows (a label, a
+button, a switch, a chip and a muted label each), a floating panel of 24 rows, and the pointer
+sweeping across it so the hovered widget changes every frame.
 
-| CPU time per frame, building the UI | Plume | Rune | Plume is |
+| CPU time per frame, building the UI | Plume | egui 0.37 | Rune |
 |---|---|---|---|
-| All 1,500 rows built every frame | **0.66 ms**, 0 allocations | 44.1 ms, 97,336 allocations | 67× faster |
-| Only the rows in view built | **22 µs**, 0 allocations | 2.68 ms, 10,115 allocations | 123× faster |
-| Rune's cheapest frame (pointer moves, no rebuild) vs Plume rebuilding everything | **0.66 ms** | 4.9 ms | 7.5× faster |
+| All 1,500 rows built every frame | **0.67 ms**, 0 allocations | 7.6 ms, 41,583 allocations | 43.0 ms, 97,336 allocations |
+| Only the rows in view built | **22 µs**, 0 allocations | 410 µs, 2,160 allocations | 2.61 ms, 10,115 allocations |
 
-| Frame time at 2400×1500: built, painted, GPU waited for | Plume | Rune, pointer moves | Rune, rebuilt every frame |
-|---|---|---|---|
-| Everything repainted, all 1,500 rows built | **6.2 ms** | 17.8 ms | 64.2 ms |
-| Everything repainted, rows in view built | **4.9 ms** | 15.7 ms | 16.3 ms |
-| Only what changed repainted, as an app runs | **0.84 ms** (0.08 ms with rows in view) | not measurable headless | not measurable headless |
+Building the UI, Plume is 11× faster than egui and 64× faster than Rune with every row built,
+18× and 116× with only the rows in view. Rune is retained: when nothing changed it skips its
+view function, and that best case (the pointer moving, nothing rebuilt) takes 4.57 ms and 242 µs.
+
+| Frame at 2400×1500: built, painted, GPU waited for | Plume | egui 0.37 | Rune, pointer moves | Rune, rebuilt |
+|---|---|---|---|---|
+| Everything repainted, all 1,500 rows built | **6.7 ms** | 16.1 ms | 17.6 ms | 62.6 ms |
+| Everything repainted, rows in view built | 4.9 ms | **3.8 ms** | 9.5 ms | 16.4 ms |
+| Only what changed repainted, as an app runs | **0.85 ms**, rows in view **0.08 ms** | | | |
+
+egui and Rune repaint the whole frame here. egui does in a window too, whenever anything
+changes; Rune can repaint less in a window, which its headless renderer doesn't do.
 
 How the comparison was made fair:
 
-- Rune is retained: when no state changes it skips its view function, and the "pointer
-  moves" rows measure that best case. Plume rebuilds its whole UI every frame.
-- Rune has no dock widget, so its version uses tab strips and absolutely placed panels,
-  slightly less work than Plume's dock.
-- Rune's headless renderer always repaints the whole frame; in a window it can repaint less.
-  Plume's full repaints include copying its canvas into the target.
-- Same machine and compiler, run back to back; CPU rows are medians of three runs, GPU rows
-  of five. Plume's GPU rows varied by under 5% between runs; Rune's "rows in view, pointer
-  moves" alternated between 9 and 16 ms. Rune was at commit `dbe04be`.
+- Plume and egui rebuild their whole UI every frame. Rune's "pointer moves" column is its
+  best case, with its view function skipped.
+- egui's dock is [egui_dock](https://github.com/Adanos020/egui_dock), the dock crate egui apps
+  use. Rune has no dock widget, so its version uses tab strips and absolutely placed panels,
+  slightly less work than a dock. egui has no switch, so its rows use a check box.
+- egui draws flat shapes, where Plume's frame has rounded corners, shadows and frosted-glass
+  floating panels. That costs GPU time: with only the rows in view, egui repaints the whole
+  frame faster than Plume does. Plume's full repaints also include copying its canvas into
+  the target.
+- egui's CPU time is `Context::run_ui` (build, layout, hit testing, shapes). Turning its
+  shapes into triangles takes another 0.4 ms with every row and 0.19 ms with the rows in view;
+  that is in its GPU rows, as Plume's own preparation for the GPU is in Plume's.
+- Same machine and compiler, the three run interleaved; CPU rows are medians of three runs,
+  GPU rows of five. Rune's "rows in view, pointer moves" alternated between 9 and 16 ms.
+  Rune was at commit `dbe04be`; egui 0.37 with egui_dock 0.22 and egui-wgpu 0.37.
 
 ```sh
 cargo run --release --example ui_bench -- --frames 300          # Plume, CPU
 cargo run --release --example ui_bench -- --frames 300 --gpu    # Plume, with the GPU
+cargo run --release --manifest-path compare/egui/Cargo.toml -- --frames 300                 # egui (add --gpu)
 cargo run --release --manifest-path compare/rune/Cargo.toml -- --frames 300 --case hover    # Rune (add --gpu,
 cargo run --release --manifest-path compare/rune/Cargo.toml -- --frames 300 --case commit   #  --only virtual)
 ```
@@ -169,7 +179,7 @@ cargo run --release --example dove_base_window
 | Example | What it shows |
 |---|---|
 | `hello` | The smallest app: a label and an icon button |
-| `showcase` | Every widget, docking, animation and renderer effect |
+| `showcase` | A Cursor-style code editor: explorer, tabs, an agent's edit inline with Keep and Undo, terminal, agent pane and composer |
 | `flow_editor` | A node editor: canvas, nodes, wires, inspector |
 | `dove_base_window` | dove's main window: frameless chrome, project tiles, a chat with its composer, editor and checks panes, dock |
 | `graphite_kit` | The widget kit laid out like dove's designs: composer, context meter, model picker, dialog, editor, agents |
@@ -178,12 +188,15 @@ cargo run --release --example dove_base_window
 | `ui_bench` | What building a dense frame costs, every row built vs. only the rows in view; `-- --gpu` also paints each frame |
 | `startup` | Time and memory to a first frame |
 
+<p align="center">
+  <img src="docs/dove.png" alt="The dove_base_window example: dove's main window built with Plume, in the Graphite theme" width="100%">
+</p>
+
 `showcase` and `dove_base_window` render headlessly at 2x with
-`-- --snapshot <file.png> [width height]`; the screenshots above are
+`-- --snapshot <file.png> [width height]`; the screenshots are
 
 ```sh
-cargo run --release --example showcase -- --snapshot docs/showcase.png 1600 1000
-cargo run --release --example showcase -- --snapshot docs/showcase-effects.png 1600 1000 effects
+cargo run --release --example showcase -- --snapshot docs/showcase.png
 cargo run --release --example dove_base_window -- --snapshot docs/dove.png
 ```
 
@@ -226,8 +239,8 @@ src/
 | Platform | Status |
 |---|---|
 | Windows | Tested on Windows 11 (DX12; Vulkan with `WGPU_BACKEND=vulkan`) |
-| Linux | Builds and passes the unit tests in CI; not yet run with a window |
-| macOS | Builds and passes the unit tests in CI; not yet run with a window |
+| Linux | Builds, passes the unit tests and renders the examples headlessly in CI (Vulkan, Mesa's lavapipe); not yet run with a window |
+| macOS | Builds, passes the unit tests and renders the examples headlessly in CI (Metal); not yet run with a window |
 
 ## Status
 
