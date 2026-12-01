@@ -1,0 +1,61 @@
+[package]
+name = "plumeui"
+version = "0.1.0"
+edition = "2021"
+# `<[T]>::as_chunks` (1.88); checked with `cargo +1.88 check --all-targets --all-features`.
+rust-version = "1.88"
+description = "A fast GPU UI toolkit: SDF shapes, shadows, glow, backdrop blur, text, widgets, floating windows and docking, repainting only what changed."
+license = "MIT"
+repository = "https://github.com/doveide/plumeui"
+documentation = "https://docs.rs/plumeui"
+readme = "README.md"
+keywords = ["gui", "ui", "wgpu", "immediate-mode", "docking"]
+categories = ["gui", "graphics", "rendering"]
+# Screenshots, CI config and the comparison benchmarks stay in the repository.
+exclude = ["/docs", "/.github", "/compare"]
+
+[dependencies]
+wgpu = "30"
+winit = "0.30"
+# Font files: outlines, metrics and kerning (the font's GPOS pair adjustments or `kern`
+# table), read straight from the bytes; `rustybuzz::ttf_parser` parses them.
+rustybuzz = "0.20"
+# rustybuzz's ttf-parser, with heap room for a glyph's variation tuples: macOS's San Francisco
+# (SFNS.ttf) has 371, past the 32 ttf-parser keeps on the stack, and without this its glyphs
+# have no outline (no text at all in the macOS UI font).
+ttf-parser = { version = "0.25", default-features = false, features = ["gvar-alloc"] }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1"
+png = "0.17"
+# SVG parsing + rasterization for icons; no text/system fonts/raster image support needed.
+resvg = { version = "0.50", default-features = false }
+# System clipboard: text, files copied in the file manager, and pictures.
+arboard = { version = "3", default-features = false, features = ["image-data"] }
+# figgen reads FigCraft's JSON.
+serde_json = { version = "1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# DX12: plume's shaders written as HLSL the way wgpu writes them, and compiled with FXC before
+# there's a device (see `render::dx12`). Both come with wgpu's DX12 backend already.
+naga = { version = "30.0.2", features = ["wgsl-in", "hlsl-out"] }
+libloading = "0.8"
+
+[dev-dependencies]
+# The glyph rasterizer's reference: its output must match fontdue's to the byte.
+fontdue = "0.9"
+# The DX12 shader test reads the HLSL wgpu writes from its debug log.
+log = "0.4"
+
+[features]
+# The figgen binary: FigCraft layer trees to `plume::design` Rust.
+figgen = ["dep:serde_json"]
+
+[[bin]]
+name = "figgen"
+required-features = ["figgen"]
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

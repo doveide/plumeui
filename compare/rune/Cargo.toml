@@ -1,0 +1,37 @@
+# Rune's version of `examples/ui_bench.rs`, for the comparison in the README. Rune is pinned at
+# the commit it was measured at; it builds as Rune's README says to depend on it (git, with its
+# patched crates).
+#
+#     cargo run --release --manifest-path compare/rune/Cargo.toml -- --frames 300 --case hover
+#     cargo run --release --manifest-path compare/rune/Cargo.toml -- --frames 300 --case commit --gpu
+[package]
+name = "rune-ui-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87", default-features = false }
+wgpu = { version = "~30.0.1", default-features = false }
+
+[features]
+# Rune's own phase clocks (view, commit, layout, text, paint, apply); adds timing overhead.
+phases = ["rune/frame-profile"]
+
+# Same codegen as plume's `cargo run --release` (cargo's default release profile).
+[profile.release]
+incremental = false
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "dbe04be337a7072e7ed16dee5e01a266c13c2b87" }
+
+# Its own workspace: not part of plume's build.
+[workspace]
